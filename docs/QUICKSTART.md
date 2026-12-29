@@ -18,6 +18,8 @@ Choose **Take a tour** to see where to work. **Next** and **Back** move through 
 
 On first launch, finish with **Open Providers** or **Go to chat**. To replay, press **F1** in the workspace or choose **Take a tour** in **Settings** or **Providers**. Replay returns to the page you started from. The tour leaves your drafts and team assignments in place. Existing work can keep running in the background.
 
+![The third stop highlights the chat composer and explains when to use each mode](screenshots/walkthrough.png)
+
 **Keyboard** — Press Tab then Enter on the welcome screen. Use the right and left arrows for the next and previous steps. Press Esc to leave.
 
 | Explore separately | Windows | Linux |
@@ -85,6 +87,10 @@ In interactive terminals you can type as soon as the first prompt appears. Use `
 
 ## From brief to handoff
 
+The starter project pairs Mara, the lead, with Theo in development, Iris in design, Leo in marketing and June in research. For a new project, choose Mixed, Software development, Game development, Marketing, Product design, Research, Content studio or Lead only.
+
+![Game development preset with the proposed team and its roles](screenshots/team-presets.png)
+
 Create a group from **New group**. Add a project using the plus by the group. Select one of the eight presets and check the roster preview before creating the project. You can change the roster later. Use **Team → New department** and **Add agent**. A plain-language description plus **Autofill summary** creates an editable role template on this device. Choose skills and a provider. To promote a specialist, open the profile and enable **Make this agent the project lead**.
 
 ### Choose a model for one agent
@@ -117,6 +123,8 @@ agency autofill "Growth strategist" "Prepare a campaign and define a success mea
 ```
 
 The first command uses the local template. The second one requests one model response.
+
+### Follow a task across roles
 
 Try this brief with a configured team.
 
@@ -190,6 +198,8 @@ The worker exits when no active work remains. Exit code 3 means at least one unr
 
 **Board → View run** shows assignments, check results, files and the final response. **Inbox → Daily brief** includes non-direct runs active in the last 24 hours plus older open work and outstanding proposals. It is assembled on this computer without sending a prompt.
 
+![Daily brief showing a project waiting for a decision and another with two files ready](screenshots/brief.png)
+
 ```sh
 agency runs
 agency tasks
@@ -203,11 +213,13 @@ Use a new destination for CLI export. On Windows the app offers a save dialog. O
 
 ## Upgrading an existing workspace
 
-Close other writers and copy the whole private workspace before upgrading. Version 0.7 reads the previous format in memory. Read-only commands leave the original unchanged. Before writing format 2, the first save preserves the original JSON as `agency.v1-<digest>.json` in the same directory. That file survives later saves. It contains private data. Keep an independent backup of the entire folder including attachments and Git copies for a full rollback.
+Close other writers and copy the whole private workspace before upgrading. When you open an older format 1 workspace, Blood Agency reads it in memory. Read-only commands leave the original unchanged. Before writing format 2, the first save preserves the original JSON as `agency.v1-<digest>.json` in the same directory. That file survives later saves. It contains private data. Keep an independent backup of the entire folder including attachments and Git copies for a full rollback.
 
 Historical call counts now exclude Git and browser tasks. Old runs retain their own ceilings and unanswered decisions. The old default pair of 18 calls and 480 minutes becomes unlimited for future Persistent work. A custom pair remains in place. A pair manually set to exactly the old defaults is indistinguishable from those defaults.
 
 ## Memory and skills
+
+For example, add **Checkout** and **Billing** as topics, link Checkout to Billing with **uses**, and record the decision “Guest checkout comes first.” When a later Team or Persistent brief mentions checkout, keyword matches and related topics help choose which approved notes to include. The graph belongs to the project. Direct mode skips this recall.
 
 ![Linked project topics and an observation in the example workspace](screenshots/memory.png)
 
@@ -260,3 +272,5 @@ To inspect the proposed change, use `git -C "COPY_PATH" diff --cached`. To check
 Inbox always records decisions. Use **Settings → Test desktop alert** to ask the OS for a sample notification. Windows notification settings and focus modes can hide it. On Linux install `notify-send` and run a desktop notification service. For optional webhook setup, see [Safety and data flow](SAFETY.md).
 
 Turn on **Blood Browser** globally, edit the allowed host list under **Edit limits**, and grant the individual agent access. Supply a public HTTPS URL in the brief. The browser reader returns limited text and a source URL. It cannot use your normal browser session, log into a site or submit a form.
+
+Try supplying one approved documentation URL and asking the researcher to quote the relevant setting and link the page. For a JavaScript-only page, attach an excerpt instead. [Testing a web delivery](WEB-CHECKS.md) uses a separate offline browser and does not require permission to read websites.

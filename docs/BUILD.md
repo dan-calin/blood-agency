@@ -120,3 +120,17 @@ See [Upstreams](research.md) and the notices next to the binaries for details. F
 | `BLOOD_AGENCY_WEBHOOK` | HTTPS destination for optional notifications. The setting is off until enabled. |
 
 Do not write credentials in scripts, skills or configuration fields. Review [Safety and data flow](SAFETY.md) before connecting a provider or repository.
+
+## Source layout
+
+| Path | What to look for |
+| --- | --- |
+| `workspace.blood` | Compiler version and local package graph. Setup fetches the matching Blood UI source. |
+| `core/` | Scheduler, task handoffs, provider adapters, project memory, permissions, Git copies and delivery checks. |
+| `desktop/` and `cli/` | The native Blood controls and drawing code, interactive terminal and command handlers. Both clients use the same core. |
+| `documents/` | Blood companion for DOCX extraction and the PDFium text API. |
+| `voice/` | C++ adapter for miniaudio and whisper.cpp. The desktop manages dictation from Blood. |
+| `browser-checks/` | The Node and Playwright runner for web deliveries. |
+| `scripts/` and `tests/` | Setup, packaging, integration fixtures and benchmarks. Blood unit tests live beside their packages. |
+
+See the [repository credits](research.md) for the source and role of each component.

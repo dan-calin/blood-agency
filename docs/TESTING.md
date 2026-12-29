@@ -32,7 +32,45 @@ Each request gets a scripted answer after a 300 ms wait. Direct returns the same
 
 These are medians of seven timed runs per configuration on a Ryzen 7 7435HS, using the 0.7 release CLI, Node 24 and Ubuntu 24.04.5 for the Linux run. Parallelism shortened the team run without reducing the number of calls. The extra work bought no quality improvement in this fixture because all four answers were fixed. For real work, compare the delivered files and the amount of manual rework too.
 
-The sections below include the web delivery checks introduced in 0.6 and earlier historical measurements.
+## Blood Browser page conversion
+
+How much time does the reader itself add? On a Ryzen 7 7435HS running Windows x64, starting Blood Browser 0.1.12 and converting a 7,727-byte HTML sample to Markdown took **45.4 ms at the median** and **59.2 ms at the 95th percentile**. This measures a local input with 100 paragraphs. Fetching a site, waiting for a model and testing a delivered web app are outside this measurement.
+
+The test used the executable in the 0.9.0 desktop package with Node 24.22.3. It starts a fresh process each time with the same Markdown options as `browser_render` in `core/providers.blood`. It discards the first run and times 25 more. The script checks the heading and all 100 item numbers in order after each run.
+
+<details>
+<summary>Reproduce the local measurement</summary>
+
+Save this as `reader.cjs`. Run `node reader.cjs "PATH_TO_BLOOD_BROWSER"` with the path to the extracted `blood-browser.exe` or `blood-browser`. The test generates its input locally and needs no provider.
+
+```js
+const { spawnSync } = require('node:child_process')
+const { performance } = require('node:perf_hooks')
+const assert = require('node:assert/strict')
+const os = require('node:os')
+
+const paragraphs = Array.from({ length: 100 }, (_, i) =>
+  '<p>Item ' + (i + 1) + '. Check the mobile layout and keyboard controls before release.</p>')
+const html = '<body><h1>Release notes</h1>' + paragraphs.join('') + '</body>'
+const args = ['markdown', '--no-js', '--block', 'image,font,style,script,media',
+  '--proxy', 'http://127.0.0.1:1', '--timeout-ms', '15000', '--html', html]
+const times = []
+for (let i = 0; i < 26; i++) {
+  const start = performance.now()
+  const r = spawnSync(process.argv[2], args, { encoding: 'utf8', timeout: 18000, windowsHide: true })
+  const ms = performance.now() - start
+  assert.equal(r.status, 0, r.error?.message || r.stderr)
+  assert.ok(r.stdout.includes('Release notes'))
+  assert.deepEqual([...r.stdout.matchAll(/Item (\d+)\./g)].map(m => Number(m[1])),
+    paragraphs.map((_, j) => j + 1))
+  if (i > 0) times.push(ms)
+}
+times.sort((a, b) => a - b)
+console.log({ platform: os.platform(), cpu: os.cpus()[0].model, node: process.version,
+  bytes: Buffer.byteLength(html), runs: times.length, medianMs: times[12], p95Ms: times[23] })
+```
+
+</details>
 
 ## Web delivery checks
 

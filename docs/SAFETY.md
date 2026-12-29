@@ -1,6 +1,6 @@
 # Safety and data flow
 
-Blood Agency 0.7 is a local preview. Use a non-sensitive test project to learn its behavior. Check the actual files and test evidence before trusting a result. Model responses and imported instructions can be wrong or misleading.
+Blood Agency is an early preview. Use a non-sensitive test project to learn its behavior. Check the actual files and test evidence before trusting a result. Model responses and imported instructions can be wrong or misleading.
 
 ## Before an unattended run
 
