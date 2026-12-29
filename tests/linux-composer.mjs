@@ -62,6 +62,11 @@ async function shot(name) {
 }
 async function key(key) {await xdo('key',key);await delay(290)}
 async function type(text) {await xdo('type','--delay','26',text);await delay(180)}
+async function expectClipboard(expected) {
+  // The X11 selection owner may still be serving the previous target.
+  await until(async()=>await run('xclip','-selection','clipboard','-out').catch(()=>'')===expected,
+    'the exact text from the selection',3000)
+}
 async function stop(proc) {
   if(proc && proc.exitCode===null && proc.signalCode===null) {
     const dead=once(proc,'exit')
@@ -151,12 +156,14 @@ try {
   } else {
     await click(396,722)
     await type('Select these words')
+    // Let the first software-rendered text layout finish before starting the drag.
+    await delay(740)
     // Press past the last character and move left, as a user would.
-    await xdo('mousemove','--window',win,533,722,'mousedown',1,'mousemove','--window',win,357,722,'sleep','0.15','mousemove','--window',win,279,722)
+    await xdo('mousemove','--window',win,533,722,'mousedown',1,'sleep','0.4','mousemove','--window',win,357,722,'sleep','0.15','mousemove','--window',win,279,722)
     await shot('selected')
     await xdo('mouseup',1)
     await key('ctrl+c')
-    assert.equal(await run('xclip','-selection','clipboard','-out'),'Select these words')
+    await expectClipboard('Select these words')
     await key('BackSpace')
     await key('ctrl+b')
     await until(async()=>(await state()).settings.sidebar_hidden===true,'hide sidebar from composer')
@@ -215,7 +222,7 @@ try {
     await delay(550)
     await shot('posted')
     await click(1026,399)
-    assert.equal(await run('xclip','-selection','clipboard','-out'),'Review both files\n\n'+long)
+    await expectClipboard('Review both files\n\n'+long)
     await click(205,469)
     await click(520,412)
     await click(862,709)

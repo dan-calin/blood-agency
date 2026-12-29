@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import {execFile,spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {mkdtemp,mkdir,readdir,rm} from 'node:fs/promises'
+import {mkdtemp,mkdir,readdir,readFile,rm} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import {tmpdir} from 'node:os'
 import {join,resolve} from 'node:path'
@@ -31,7 +31,41 @@ async function until(test,message,tries=80){
   throw new Error(message)
 }
 let client,windowId,clip,problem
-const shot=async page=>{await wait(240);await run('scrot','-o','-u',join(target,'linux-welcome-'+page+'.png'))}
+// The seven progress marks are 13x4 at 1x with a four-pixel gap.
+// Match only the solid centers, independent of the location of the tour card.
+function tourProgress(pixels) {
+  const active=Buffer.from('ff6176'.repeat(7),'hex')
+  const rest=Buffer.from('47474d'.repeat(7),'hex')
+  const gap=Buffer.from('1d1d21','hex')
+  for(let start=pixels.indexOf(active);start!==-1;start=pixels.indexOf(active,start+3)){
+    if(!pixels.subarray(start+7*3,start+17*3).includes(gap))continue
+    let count=0, index=0
+    for(;index<7;index++){
+      const offset=start+index*17*3
+      const sample=pixels.subarray(offset,offset+active.length)
+      if(index===count && sample.equals(active))count++
+      else if(!sample.equals(rest))break
+    }
+    if(index===7)return count
+  }
+  return 0
+}
+async function expectStep(expected){
+  const path=join(home,'tour.ppm')
+  let seen
+  await until(async()=>{
+    await run('scrot','-o','-u',path)
+    seen=tourProgress(await readFile(path))
+    return seen===expected
+  },'Tour progress did not reach step '+expected,18).catch(error=>{
+    throw new Error(error.message+' (last visible step '+seen+')',{cause:error})
+  })
+}
+async function shot(page,step){
+  await wait(240)
+  if(step!==undefined)await expectStep(step)
+  await run('scrot','-o','-u',join(target,'linux-welcome-'+page+'.png'))
+}
 const click=async(xpos,ypos)=>{await x('mousemove','--window',windowId,xpos,ypos,'click',1);await wait(300)}
 const key=async(...keys)=>{await x('key','--clearmodifiers',...keys);await wait(200)}
 const type=async text=>{await x('type','--delay',14,text);await wait(140)}
@@ -73,7 +107,7 @@ server.listen(0,'127.0.0.1')
 await once(server,'listening')
 try{
   await start('--tour')
-  await shot('standalone')
+  await shot('standalone',1)
   const skipped=once(client,'exit')
   await key('Escape')
   await until(()=>client.exitCode!==null,'Standalone tour did not exit')
@@ -83,20 +117,24 @@ try{
   await shot('first')
   await key('Tab')
   await key('Return')
-  await shot('projects')
+  await shot('projects',1)
   await key('Right')
-  await shot('team')
+  await shot('team',2)
   await key('Left')
+  await expectStep(1)
   await key('Return')
+  await expectStep(2)
+  let step=2
   for (const page of ['chat','inbox','board','memory','providers']){
     await key('Right')
-    await shot(page)
+    await shot(page,++step)
   }
   await key('Return')
-  await shot('finish')
+  await shot('finish',0)
   await key('F1')
+  await expectStep(1)
   await key('Escape')
-  await shot('replay-exit')
+  await shot('replay-exit',0)
   await click(100,340)
   await shot('exit')
   const after=await state()

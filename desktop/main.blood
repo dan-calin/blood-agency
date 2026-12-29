@@ -176,6 +176,9 @@ priv fn shell(s: State, mut sh: ui.app.Shell<u64, Msg>) {
         capacity: 2048
     })
     sh.on_change(|info| Msg.Viewport { focused: info.focused, height: info.h })
+    // Measure the new page and focus its button before the host goes idle.
+    // sync_tour clears focus_next as soon as the button is mounted.
+    if s.tour.step!=0 && s.tour.focus_next { sh.every("tour-focus",std.time.millis(16),.Tick) }
     if s.intro_ns<INTRO_NS || pulse_live(s) { sh.every("welcome-pulse", std.time.nanos(16_666_667), .Tick) }
     if s.app_running || s.open_app!=0 || s.rt.running > 0 || agency.has_work(s.db) || !s.req.is_empty() || agency.voice_busy(s.voice) || agency.rendering(s.side.html) || s.focus=="message" || s.quit_after != 0 {
         sh.every("work", std.time.millis(65), .Tick)
