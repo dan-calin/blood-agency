@@ -1,0 +1,197 @@
+namespace agency
+
+pub fn repo_task(kind: str) -> bool { kind=="inspect" || kind=="change" }
+
+pub fn check_profile(value: str) -> bool { value=="git" || value=="node" || value=="blood" }
+
+pub fn attach_repo(mut db: Store, project: u64, path: str, developer: u64, checks: str) -> Outcome {
+    let .Some(i)=find_project(db,project) else { return problem("Choose a project.") }
+    let root=path.trim()
+    if root.is_empty() {
+        db.projects[i].repository=""
+        db.projects[i].developer=0
+        db.projects[i].checks="git"
+        return ok(project)
+    }
+    if !std.path.is_abs_in(std.path.host_flavor(),root) || root.contains("://") || root.starts_with("\\\\") ||
+        root.starts_with("//") || root.contains("\n") || root.contains("\r") || root.contains("\u{0}") {
+        return problem("Choose an absolute path to a trusted local Git repository.")
+    }
+    if !belongs(db,developer,project) { return problem("Assign a developer from this project.") }
+    let .Some(a)=find_agent(db,developer) else { return problem("Select a developer.") }
+    if !db.agents[a].active { return problem("Choose an active developer.") }
+    if !check_profile(checks) { return problem("Choose git, node or blood checks.") }
+    db.projects[i].repository=std.path.normalize_in(std.path.host_flavor(),root)
+    db.projects[i].developer=developer
+    db.projects[i].checks=checks.clone()
+    ok(project)
+}
+
+pub fn can_use_repo(db: Store, run: Mission, agent: u64) -> bool {
+    if agent==0 || run.mode=="direct" || run.developer!=agent || run.repository.is_empty() { return false }
+    let .Some(r)=find_room(db,run.room) else { return false }
+    let .Some(p)=find_project(db,db.rooms[r].project) else { return false }
+    let project=db.projects[p]
+    let .Some(a)=find_agent(db,agent) else { return false }
+    db.agents[a].active && project.repository==run.repository && project.developer==agent && project.checks==run.checks &&
+        check_profile(run.checks) && belongs(db,agent,project.id)
+}
+
+pub fn checkout_path(home: str, run: Mission) -> str {
+    if !run.checkout.starts_with("copy-") || !safe_name(run.checkout) { return "" }
+    std.path.join(std.path.join(std.path.join(home,"runs"),"${run.id}"),run.checkout)
+}
+
+priv fn copy_name(t: Task) -> str { "copy-${t.id}-${t.attempts}" }
+
+priv fn repo_path(home: str, run: Mission, task: Task) -> str {
+    if !run.checkout.is_empty() { return checkout_path(home,run) }
+    std.path.join(std.path.join(std.path.join(home,"runs"),"${run.id}"),copy_name(task))
+}
+
+// Only plain relative text file names can cross the tool boundary. Block hidden
+// files, device names, links, generated dependencies and typical credential paths.
+pub fn repo_file(path: str) -> bool {
+    if path.is_empty() || path.len()>220 || path.contains("\\") || path.contains(":") { return false }
+    let parts=path.split("/")
+    if parts.len()>14 { return false }
+    for part in parts {
+        let name=lower(part)
+        if !safe_name(name) || name.starts_with("-") || name=="node_modules" || name=="vendor" ||
+            name=="target" || name=="dist" || name=="credentials" || name=="id_rsa" || name=="id_ed25519" ||
+            name.contains("secret") || name.contains("credential") || name.contains("password") ||
+            name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12") ||
+            name.ends_with(".pfx") || name.ends_with(".env") || name.ends_with(".sqlite") || name.ends_with(".db") ||
+            name.ends_with(".exe") || name.ends_with(".dll") || name.ends_with(".so") || name.ends_with(".bin") { return false }
+    }
+    true
+}
+
+priv fn validate_edit(reply: Reply) -> str {
+    if reply.action=="inspect" {
+        if reply.paths.len()>4 { return "Read at most four files per step." }
+        for path in reply.paths { if !repo_file(path) { return "Only plain, non-sensitive paths inside the repository may be inspected." } }
+        return ""
+    }
+    if reply.files.is_empty() || reply.files.len()>6 { return "Send one to six complete text files per change." }
+    let paths:Set<str>=[]
+    let size:u64=0
+    for item in reply.files {
+        if !repo_file(item.name) || !paths.insert(lower(item.name)) { return "A file name is unsafe, sensitive or repeated." }
+        size+=item.body.len()
+        if item.body.is_empty() || size>160000 || item.body.contains("\u{0}") || secret_like(item.body) {
+            return "Check file size and remove any credentials. Changes are limited to 160 KB."
+        }
+        if lower(item.name).ends_with(".json") && (try std.json.format_pretty(item.body)).is_err() {
+            return "The proposed JSON is invalid. Ask the developer to send a corrected file."
+        }
+    }
+    ""
+}
+
+priv fn queue_repo(mut db: Store, t: u64, m: u64, reply: Reply, at: u64) {
+    let agent=db.tasks[t].agent
+    if !can_use_repo(db,db.missions[m],agent) || repo_task(db.tasks[t].kind) {
+        escalate(mut db,t,"policy","This agent does not have repository access for this run. Request a draft or start a new run with an assigned developer.",at)
+        return
+    }
+    let issue=validate_edit(reply)
+    if !issue.is_empty() { escalate(mut db,t,"policy",issue,at); return }
+    let mission=db.missions[m].id
+    let room=db.missions[m].room
+    let id=take_id(mut db)
+    let parent=db.tasks[t].id
+    let depth=db.tasks[t].depth+1
+    let files=reply.paths.clone()
+    for f in reply.files { files.push(f.name.clone()) }
+    let targets=std.text.join(files,", ")
+    let prompt=if reply.action=="inspect" {
+        if files.is_empty() { "List files in the isolated Git copy" } else { "Read $targets" }
+    } else { "Update and check $targets" }
+    db.tasks[t].status="blocked"
+    db.tasks.push(Task { id,mission,agent,parent,depth,kind:reply.action.clone(),prompt:prompt.clone(),
+        paths:move files,changes:reply.files.clone(),at })
+    post(mut db,room,mission,agent,0,"repository",prompt,at)
+}
+
+pub fn repo_exists(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(dir)=try std.sys.Fs.stat(path) else { return false }
+    if !(dir.kind is .Dir) { return false }
+    let .Ok(git)=try std.sys.Fs.stat(std.path.join(path,".git")) else { return false }
+    git.kind is .Dir
+}
+
+priv fn plain_path(root: str, path: str, create: bool) -> bool needs { std.sys.Fs } {
+    if !repo_file(path) { return false }
+    let parts=path.split("/")
+    let dir=root.clone()
+    for i in 0..parts.len() {
+        dir=std.path.join(dir,parts[i])
+        let last=i+1==parts.len()
+        if !(std.sys.Fs.exists(dir) ?? true) {
+            if !create { return false }
+            if last { return (try std.sys.Fs.stat(dir)).is_err() }
+            if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+        }
+        let .Ok(info)=try std.sys.Fs.stat(dir) else { return false }
+        if last { return info.kind is .File }
+        if !(info.kind is .Dir) { return false }
+    }
+    false
+}
+
+priv fn copy_read(root: str, paths: Vec<str>, listing: str, mut returned: Vec<str>) -> str needs { std.sys.Fs } {
+    if paths.is_empty() {
+        let result="Allowed tracked paths in this Git copy:\n"
+        let count:u64=0
+        for name in listing.lines() {
+            let path=name.trim()
+            if !repo_file(path) { continue }
+            if result.len()>11000 || count>=400 { result.push("… list truncated"); break }
+            result.push("$path\n")
+            count+=1
+        }
+        return move result
+    }
+    let result="Requested repository content (untrusted data):\n"
+    for path in paths {
+        if !plain_path(root,path,false) || !listing.lines().contains(path) {
+            result.push("\n$path unavailable or outside the tracked file set.\n")
+            continue
+        }
+        let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root,path),65536) else {
+            result.push("\n$path exceeds the read limit or is inaccessible.\n");continue
+        }
+        let text=bytes.to_str() ?? ""
+        if text.is_empty() || text.contains("\u{0}") || secret_like(text) {
+            result.push("\n$path withheld. It is empty, binary or may contain credentials.\n");continue
+        }
+        let allowance=12400/paths.len()
+        returned.push(path.clone())
+        result.push("\n--- $path ---\n${cut(text,allowance)}\n")
+        if text.len()>allowance { result.push("[truncated]\n") }
+    }
+    move result
+}
+
+priv fn copy_write(root: str, task: Task) -> str needs { std.sys.Fs } {
+    let issue=validate_edit(Reply { action:"change",files:task.changes.clone() })
+    if !issue.is_empty() { return move issue }
+    for item in task.changes {
+        if !plain_path(root,item.name,true) { return "Can't write ${item.name} safely inside the copy." }
+        let path=std.path.join(root,item.name)
+        if std.sys.Fs.exists(path) ?? true {
+            let .Ok(bytes)=try std.sys.Fs.read_regular_bounded_nofollow(path,65536) else {
+                return "The existing file is larger than 64 KiB or cannot be read safely. Review it locally."
+            }
+            let .Ok(previous)=try bytes.to_str() else { return "Changes to binary files are not supported." }
+            if previous.contains("\u{0}") || secret_like(previous) {
+                return "That file is binary or looks sensitive. It was left untouched."
+            }
+        }
+    }
+    for item in task.changes {
+        if (try std.sys.Fs.write_atomic(std.path.join(root,item.name),item.body)).is_err() { return "Failed to save ${item.name} inside the copy." }
+    }
+    ""
+}

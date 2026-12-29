@@ -1,0 +1,143 @@
+namespace agency
+
+test "voice preferences survive reloading and distinguish unset from automatic detection" {
+    let old=std.json.decode<Settings>("{\"calls\":7}")?
+    assert old.calls==7 && old.voice_language.is_empty() && !old.voice_turbo
+    let db=agency_store()
+    assert set_option(mut db,"voice-model","turbo").error.is_empty()
+    assert db.settings.voice_language=="auto" && db.settings.voice_turbo
+    assert set_option(mut db,"voice-language","ro").error.is_empty()
+    assert !configure_voice(mut db,"xx",false).error.is_empty()
+    assert !set_option(mut db,"voice-model","bad").error.is_empty()
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(copy) && preferred_language(copy.settings)=="ro" && copy.settings.voice_turbo
+}
+
+test "each update has a separate 1 GB budget, without a count cap" {
+    let db=agency_store()
+    let digest=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("synthetic")))
+    let picture=Attachment {name:"large.png",mime:"image/png",size:MAX_FILE,digest:digest.clone()}
+    let note=Attachment {name:"notes.txt",mime:"text/plain",size:MAX_TEXT,digest:digest.clone()}
+    let run=send_message(mut db,101,102,"team","Start",1,[picture.clone()]).id
+    let job=claim(mut db,2)
+    assert job!=0 && db.tasks[0].status=="running"
+    assert steer(mut db,run,"Too large",3,[picture.clone(),note.clone()]).id==0
+    assert db.tasks[0].status=="running" && db.posts.len()==1
+    assert steer(mut db,run,"More text",4,[note.clone()]).id==run
+    let images:Vec<Attachment>=[]
+    for i in 0..40u64 { images.push(Attachment {name:"$i.png",mime:"image/png",size:50000,digest:digest.clone()}) }
+    let id=send_message(mut db,101,102,"team","Later",5,images).id
+    assert id!=0 && steer_queued(mut db,id,run,6).id==run
+    assert db.queue.is_empty() && valid_store(db)
+    let doc=Attachment {name:"report.docx",mime:"text/plain",source_size:MAX_DOCUMENT,size:600,digest:digest.clone()}
+    assert valid_attachments([doc.clone(),doc.clone(),note.clone()])
+    assert !valid_attachments([doc.clone(),doc.clone(),note.clone(),note.clone()])
+    doc.source_size+=1
+    assert !valid_attachments([doc.clone()])
+}
+
+test "live dictation replaces provisional words and tolerates split UTF-8 and CRLF" {
+    let v=Voice {phase:"opening"}
+    let pending=std.bytes.Bytes.new()
+    let raw=std.bytes.of_str("READY\r\nLEVEL 80\r\nPARTIAL Bun\nPARTIAL Bună")
+    pending.push_bytes(raw[0..raw.len()-1])
+    voice_lines(mut v,mut pending,13)
+    assert v.phase=="listening" && v.level==80 && v.partial=="Bun" && v.transcript.is_empty()
+    pending.push_byte(raw[raw.len()-1])
+    pending.push_bytes(std.bytes.of_str(" dimineața\r\n"))
+    voice_lines(mut v,mut pending,15)
+    assert v.partial=="Bună dimineața" && v.started==13 && pending.is_empty()
+    pending.push_bytes(std.bytes.of_str("THINK\nPARTIAL stale\nOK Bună seara!\n"))
+    voice_lines(mut v,mut pending,20)
+    assert v.phase=="thinking" && v.partial=="Bună dimineața" && v.transcript=="Bună seara!"
+    voice_fail(mut v,"cancelled")
+    assert v.partial.is_empty() && v.transcript.is_empty()
+}
+
+test "FIFO is per room and starts the clock only at delivery, even across checkpoints" {
+    let db=agency_store()
+    let direct=room_create(mut db,100,104,"Side").id
+    let first=send_message(mut db,101,102,"team","First",100)
+    let second=send_message(mut db,101,104,"direct","Second",110)
+    let third=send_message(mut db,101,102,"persistent","Third",115)
+    let other=send_message(mut db,direct,0,"team","Independent",120)
+    assert first.id!=0 && second.id!=0 && third.id!=0 && other.id!=0
+    assert db.missions.len()==2 && db.tasks.len()==2 && db.queue.len()==2
+    assert !prompt_for(db,db.tasks[0]).contains("Second")
+    assert !dispatch_messages(mut db,130)
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(copy) && copy.queue[0].id==second.id
+    assert recover(mut copy,150)
+    assert !has_work(copy) && !dispatch_messages(mut copy,180)
+    assert cancel_run(mut copy,first.id,190).id!=0
+    assert has_work(copy) && dispatch_messages(mut copy,4000000)
+    assert copy.queue.len()==1 && copy.queue[0].id==third.id
+    assert copy.missions[2].goal=="Second" && copy.missions[2].agent==104
+    assert copy.missions[2].started==4000000 && copy.missions[2].deadline>4000000
+    assert remove_queued(mut copy,third.id).id==third.id && copy.queue.is_empty()
+    assert copy.posts[copy.posts.len()-1].body=="Second" && valid_store(copy)
+}
+
+test "Steer updates a live run, rejects stale replies and preserves the remaining budget" {
+    let db=agency_store()
+    let run=send_message(mut db,101,102,"persistent","Design a room",1).id
+    let job=claim(mut db,2)
+    let q=send_message(mut db,101,102,"persistent","Use warm colors",3).id
+    assert db.missions[0].used==1 && db.queue.len()==1
+    assert steer_queued(mut db,q,run,4).id==run && db.queue.is_empty()
+    assert db.missions.len()==1 && db.missions[0].used==1 && db.tasks[0].status=="queued"
+    assert claim(mut db,5)==job
+    receive(mut db,job,1,Reply {text:"old"},6)
+    assert db.tasks[0].status=="running" && db.missions[0].result.is_empty()
+    assert prompt_for(db,db.tasks[0]).contains("Owner update")
+    assert prompt_for(db,db.tasks[0]).contains("Use warm colors")
+    receive(mut db,job,2,Reply {text:"Warm"},7)
+    assert db.missions[0].result=="Warm" && db.missions[0].used==2
+    assert steer(mut db,run,"Late",8).id==0 && valid_store(db)
+}
+
+test "steering does not bypass Inbox, cross modes or revive cancelled work" {
+    let db=agency_store()
+    let run=send_message(mut db,101,102,"team","Question",1).id
+    let job=claim(mut db,2)
+    let q=send_message(mut db,101,104,"direct","Private",3).id
+    assert steer_queued(mut db,q,run,4).id==0 && db.queue.len()==1
+    receive(mut db,job,1,Reply {action:"owner",text:"Which option?"},5)
+    assert steer(mut db,run,"Pick",6).id==0
+    assert !has_work(db) && pending(db)==1 && !dispatch_messages(mut db,7)
+    db.agents[1].active=false
+    let _=cancel_run(mut db,run,8)
+    assert dispatch_messages(mut db,9) && !db.queue[0].issue.is_empty() && !has_work(db)
+    assert steer(mut db,run,"Redirect",10).id==0
+    db.agents[1].active=true
+    assert retry_queued(mut db,q).id==q && dispatch_messages(mut db,11)
+    assert db.missions[1].agent==104 && db.queue.is_empty() && valid_store(db)
+}
+
+test "steering during handoff reaches the specialist and lead without replaying completed tasks" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"delegate",tasks:[Assignment {target:104,task:"Build"},Assignment {target:106,task:"Design"}]},1011)
+    let first=claim(mut db,1012)
+    let second=claim(mut db,1013)
+    receive(mut db,first,1,Reply {text:"Complete"},1014)
+    let run=db.missions[0].id
+    assert steer(mut db,run,"Make it accessible",1015).id==run
+    assert db.tasks[0].status=="blocked" && db.tasks[1].status=="done"
+    assert claim(mut db,1016)==second && prompt_for(db,db.tasks[2]).contains("Make it accessible")
+    receive(mut db,second,2,Reply {text:"Revised"},1017)
+    assert claim(mut db,1018)==lead
+    assert prompt_for(db,db.tasks[0]).contains("Make it accessible") && valid_store(db)
+}
+
+test "multimodal envelopes are well-formed and Claude ignores non-final events" {
+    let images:Vec<ImagePart>=[ImagePart {mime:"image/png",encoded:"YWJj"}]
+    let raw=claude_input("quote \" Romanian ș\n",images)
+    assert json_text(raw,"type")=="user"
+    assert raw.contains("image/png") && raw.contains("YWJj") && raw.ends_with("\n")
+    assert json_text(vision_payload("model","quote \"",images),"model")=="model"
+    assert claude_result(r#"{"type":"assistant","result":"draft"}"#)==""
+    assert claude_result(r#"{"type":"result","subtype":"success","is_error":true,"result":"draft"}"#)==""
+    assert claude_result(r#"{"type":"result","subtype":"success","is_error":false,"result":"Ready"}"#)=="Ready"
+    assert !valid_attachments([Attachment {name:"bad",digest:"../other",size:3,mime:"image/png"}])
+}

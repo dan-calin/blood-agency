@@ -1,0 +1,222 @@
+namespace studio
+
+// A tour only changes which page is shown. Keep the editor, inspector,
+// selected room and background jobs in place for the return trip.
+priv struct Tour {
+    step:u64=0
+    origin:str=""
+    welcome:bool=false
+    alone:bool=false
+    target:ui.Rect=ui.Rect.zero()
+    control:ui.Rect=ui.Rect.zero()
+    focus_next:bool=true
+}
+
+priv fn tour_card() -> ui.Id {ui.key("root").child("tour").child("card")}
+
+priv fn tour_page(step:u64) -> str {
+    match step {
+        2 => "team"
+        4 => "inbox"
+        5 => "board"
+        6 => "memory"
+        7 => "providers"
+        _ => "chat"
+    }
+}
+
+priv fn start_tour(mut s:State,step:u64,alone:bool=false) {
+    if s.tour.step!=0 || !s.form.page.is_empty() || !s.menu.items.is_empty() || agency.voice_busy(s.voice) {return}
+    let first=show_start(s)
+    let n=if step==0 || step>agency.TOUR_STEPS {1u64} else {step}
+    s.tour=Tour {step:n,origin:s.page.clone(),welcome:first,alone}
+    s.page=tour_page(n)
+    s.intro_ns=INTRO_NS
+    s.focus=""
+}
+
+priv fn leave_tour(mut s:State,mut cmds:ui.Cmds<Msg>,setup:bool) {
+    if s.tour.alone {cmds.quit();return}
+    s.page=if setup {"providers"} else {s.tour.origin.clone()}
+    if s.tour.welcome {
+        s.db.settings.welcome_pending=false
+        s.rt.dirty=true
+    }
+    s.tour=Tour {}
+    if s.page=="chat" && s.side.task==0 {s.focus="message"}
+}
+
+priv fn tour_update(mut s:State,move msg:Msg,mut cmds:ui.Cmds<Msg>) {
+    match move msg {
+        .Exit => cmds.quit()
+        .Viewport {focused,height} => s.pulse_window=focused && height>0.0
+        .Tap {key,id:_} => {
+            let n=s.tour.step
+            if key=="close" {
+                leave_tour(mut s,mut cmds,false)
+                if !s.tour.alone {open_form(mut s,"close",0)}
+                return
+            }
+            if key=="tour-exit" || key=="cancel" {leave_tour(mut s,mut cmds,false);return}
+            if key=="tour-next" && n==agency.TOUR_STEPS {leave_tour(mut s,mut cmds,s.tour.welcome);return}
+            if key=="tour-back" && n>1 {s.tour.step-=1}
+            else if key=="tour-next" {s.tour.step+=1}
+            else {return}
+            s.page=tour_page(s.tour.step)
+            s.tour.target=ui.Rect.zero()
+            s.tour.control=ui.Rect.zero()
+            s.tour.focus_next=true
+        }
+        _ => ()
+    }
+}
+
+// Measure the real widgets after layout, including the compact sidebar
+// and a composer that may have grown to fit a draft or attachments.
+priv fn tour_anchor(step:u64) -> ui.Id {
+    let root=ui.key("root").child("tour-workspace")
+    let rail=root.child("rail")
+    let main=root.child("main")
+    match step {
+        1 => rail.child("tree").child("projects")
+        3 => main.child("work").child("chat").child("dock").child("composer")
+        4 => rail.child("shortcuts").child("inbox")
+        7 => rail.child("admin").child("providers")
+        _ => main.child("top").child(tour_page(step))
+    }
+}
+
+// Keep the actual action in view as well as the route to its page.
+priv fn tour_control(s:State,scene:ui.Scene<Msg>) -> ui.Rect {
+    let work=ui.key("root").child("tour-workspace").child("main").child("work")
+    let content=work.child("page-${s.page}-${s.project}-${s.run}").child("content")
+    if s.tour.step==2 && !s.db.agents.is_empty() {
+        let chief=lead(s)
+        let dept=s.db.agents[agency.find_agent(s.db,chief) ?? 0].dept
+        if scene.rect_of(content.child("dept-$dept").child("person-$chief").child("edit")) is .Some(row) &&
+            scene.rect_of(work) is .Some(view) && row.y>=view.y && row.y+row.h+250.0<=view.y+view.h {return row}
+    }
+    let id=match s.tour.step {
+        2 | 4 | 6 => content.child("heading").child("cta")
+        5 => work.child("board").child("search").child("board-filter")
+        7 => content.child("onboarding").child("local")
+        _ => return ui.Rect.zero()
+    }
+    scene.rect_of(id) ?? ui.Rect.zero()
+}
+
+priv fn sync_tour(mut s:State,mut scene:ui.Scene<Msg>) -> bool {
+    if s.tour.step==0 { return false }
+    let r=scene.rect_of(tour_anchor(s.tour.step)) ?? ui.Rect.zero()
+    let ctl=tour_control(s,scene)
+    if s.tour.target!=r || s.tour.control!=ctl {
+        s.tour.target=r
+        s.tour.control=ctl
+        return true
+    }
+    // The card only mounts after the first measurement. A focus request
+    // during the page change would be lost before that button exists.
+    if s.tour.focus_next {
+        let id=tour_card().child("actions").child("next")
+        if scene.rect_of(id).is_none() {return false}
+        s.tour.focus_next=false
+        scene.input_with(mut s,.Focus {id},render,drive_update)
+        return scene.focused()==id
+    }
+    false
+}
+
+priv fn tour_clamp(n:f32,lo:f32,hi:f32) -> f32 {std.num.max<f32>(lo,std.num.min<f32>(hi,n))}
+
+priv fn tour_cutout(r:ui.Rect,w:f32,h:f32) -> ui.Rect {
+    let x=tour_clamp(r.x-4.0,3.0,w-3.0)
+    let y=tour_clamp(r.y-4.0,3.0,h-3.0)
+    let right=tour_clamp(r.x+r.w+4.0,x,w-3.0)
+    let bottom=tour_clamp(r.y+r.h+4.0,y,h-3.0)
+    ui.Rect.new(x,y,right-x,bottom-y)
+}
+
+priv fn tour_position(t:Tour,r:ui.Rect,w:f32,h:f32) -> ui.Rect {
+    let width=std.num.min<f32>(384.0,w-24.0)
+    let height=214.0
+    let x=r.x+r.w*0.5-width*0.5
+    let y=r.y+r.h+17.0
+    if t.step==1 || ((t.step==4 || t.step==7) && t.control.w==0.0) {
+        x=r.x+r.w+17.0
+        y=r.y+r.h*0.5-height*0.5
+    } else if t.step==3 {
+        y=r.y-height-17.0
+    }
+    ui.Rect.new(tour_clamp(x,12.0,w-width-12.0),tour_clamp(y,12.0,h-height-12.0),width,height)
+}
+
+priv fn shade(mut v:ui.View<Msg>,x:f32,y:f32,w:f32,h:f32) {
+    let _=v.paint_rect(ui.PaintRect {at:ui.Rect.new(x,y,w,h),fill:ui.Color.from_rgb(0x030305,0.51)})
+}
+
+priv fn spotlight(mut v:ui.View<Msg>,r:ui.Rect,b:ui.Rect,w:f32,h:f32) {
+    shade(mut v,0.0,0.0,w,r.y)
+    shade(mut v,0.0,r.y,r.x,r.h)
+    shade(mut v,r.x+r.w,r.y,w-r.x-r.w,r.h)
+    shade(mut v,0.0,r.y+r.h,w,h-r.y-r.h)
+    let _=v.paint_rect(ui.PaintRect {at:r,fill:ui.Color.from_rgb(ROSE,0.009),border_w:1.6,border_color:col(ROSE),radius:10.0})
+    let _=v.paint_rect(ui.PaintRect {at:ui.Rect.new(b.x-4.0,b.y+1.0,b.w+8.0,b.h+7.0),fill:ui.Color.from_rgb(0,0.23),radius:17.0})
+}
+
+priv fn tour_view(s:State,mut v:ui.View<Msg>,width:f32,height:f32) {
+    let n=s.tour.step
+    let total=agency.TOUR_STEPS
+    let t=agency.tour_step(n)
+    if n==3 && is_direct(s) {
+        t.title="Talk to one agent"
+        t.body="Only this agent replies here. To delegate or run a longer task, open a project channel and choose Team or Persistent."
+    }
+    let last=n==total
+    let target=tour_cutout(s.tour.target,width,height)
+    let detail=s.tour.control.w>0.0
+    let r=if detail {tour_cutout(s.tour.control,width,height)} else {target}
+    let b=tour_position(s.tour,r,width,height)
+    let layer=v.style(ui.Style {overlay:true,blocks_input:true})
+    v.col("tour",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets {left:b.x,top:b.y},style:layer}) {mut v =>
+        v.key(.Escape,ui.Mods {},act("tour-exit"))
+        v.key(.Right,ui.Mods {},act("tour-next"))
+        v.key(.Left,ui.Mods {},act("tour-back"))
+        // Let the focused button own Enter, including Back and Skip tour.
+        if s.tour.target.w==0.0 {shade(mut v,0.0,0.0,width,height);return}
+        spotlight(mut v,r,b,width,height)
+        if detail {
+            let _=v.paint_rect(ui.PaintRect {at:target,fill:ui.Color.from_rgb(ROSE,0.02),border_w:1.2,border_color:col(ROSE),radius:9.0})
+        }
+        let skin=v.style(ui.Style {bg:.Some(col(0x1d1d21)),border:.Some(col(0x45454b)),border_w:1.0,radius:14.0,overlay:true,blocks_input:true})
+        v.col("card",ui.Box {w:.Fixed(b.w),h:.Fixed(b.h),pad:ui.Insets.xy(20.0,17.0),style:skin}) {mut v =>
+            v.describe_dialog()
+            v.row("top",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                label(mut v,"area",t.area,13.0,ROSE,ui.FACE_SEMIBOLD)
+                label(mut v,"count","$n of $total",12.5,MUTE)
+                v.space()
+                v.row("progress",ui.Box {w:.Hug,gap:4.0}) {mut v =>
+                    for i in 0..total {
+                        let st=panel(mut v,if i<n {ROSE} else {0x47474d},2.0)
+                        v.rect("step-$i",ui.Box {w:.Fixed(13.0),h:.Fixed(4.0),style:st})
+                    }
+                }
+            }
+            gap(mut v,"space",12.0)
+            label(mut v,"heading",t.title,20.0,TEXT,ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            gap(mut v,"after-heading",6.0)
+            paragraph(mut v,"detail",t.body,14.0,SUB)
+            v.describe_live_polite()
+            v.space()
+            v.row("actions",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                if !last || s.tour.welcome {
+                    welcome_link(mut v,"exit",if last {"Go to chat"} else {"Skip tour"},act("tour-exit"))
+                }
+                v.space()
+                if n>1 {button(mut v,"back","Back",act("tour-back"))}
+                let title=if !last {"Next"} else if s.tour.alone {"Close tour"} else if s.tour.welcome {"Open Providers"} else {"Finish"}
+                button(mut v,"next",title,act("tour-next"),true)
+            }
+        }
+    }
+}

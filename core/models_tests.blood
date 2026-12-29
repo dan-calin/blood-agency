@@ -1,0 +1,65 @@
+namespace agency
+
+test "model and effort belong to one employee and each claimed task records its own choice" {
+    let db=agency_store()
+    let a=db.agents[0].clone()
+    a.model="my-model"
+    a.effort="high"
+    assert agent_edit(mut db,a.clone()).id==a.id
+    let loaded=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(loaded) && loaded.agents[0].model=="my-model"
+    assert loaded.agents[1].model.is_empty() && loaded.providers[0].model.is_empty()
+    assert send_message(mut db,101,a.id,"team","test",100).id>0 && claim(mut db,102)>0
+    assert db.tasks[0].model=="my-model" && db.tasks[0].effort=="high"
+    a.model="--changing-arguments"
+    assert agent_edit(mut db,a.clone()).id==0
+    a.model=""
+    a.effort="high\n-s"
+    assert agent_edit(mut db,a.clone()).id==0
+    switch_provider(mut a,2)
+    assert a.model.is_empty() && a.effort.is_empty()
+    assert agent_edit(mut db,a.clone()).id==a.id && db.tasks[0].effort=="high"
+    assert model_issue("claude","haiku","high")!=""
+    assert !std.json.encode(Completion {model:"test",messages:[]}).contains("reasoning_effort")
+    let raw=vision_payload("test","Test",[],"high")
+    assert json_text(raw,"reasoning_effort")=="high"
+}
+
+test "Codex catalogue offers only visible models and supported effort values" {
+    let list=codex_choices(r#"{"models":[{"slug":"silent","visibility":"hide"},{"slug":"s","visibility":"list","supported_reasoning_levels":[{"effort":"medium"},{"effort":"unknown"},{"effort":"xhigh"}]},{"slug":"s","visibility":"list"},{"slug":"--bad","visibility":"list"}]}"#)
+    assert list.len()==1 && list[0].id=="s" && list[0].efforts.len()==2
+    assert list[0].efforts[0]=="medium" && list[0].efforts[1]=="xhigh"
+    assert codex_choices("broken").is_empty()
+}
+
+test "Astra routing prioritizes engineering and UX while retaining explicit agent overrides" {
+    let db=agency_store()
+    assert !offers_astra([ModelChoice {id:ASTRA,efforts:["high"]}])
+    assert offers_astra([ModelChoice {id:ASTRA,efforts:["low","medium","high"]}])
+    assert agent_inference(db,db.agents[1]).model.is_empty()
+    assert set_option(mut db,"astra-roles","on").error.is_empty()
+    for role in ["UX researcher","Product designer","Full-stack engineer","UI/UX writer","UI designer","UX","Design lead","Technical artist","Systems architect","Developer","Programator"] {
+        assert role_effort(role,false,[])=="high"
+    }
+    for role in ["Researcher","Test engineer","Linux analyst","QA","Cercetător","Game designer"] {
+        assert role_effort(role,false,[12])=="medium"
+    }
+    assert role_effort("Copywriter",false,[])=="low" && role_effort("Game director",true,[])=="high"
+    let automatic=agent_inference(db,db.agents[2])
+    assert automatic.model==ASTRA && automatic.effort=="high"
+    let iris=db.agents[2].clone()
+    iris.effort="low"
+    assert agent_inference(db,iris).effort=="low"
+    iris.effort=""
+    iris.model="other"
+    assert agent_inference(db,iris).model=="other" && agent_inference(db,iris).effort.is_empty()
+    switch_provider(mut iris,2)
+    assert agent_inference(db,iris).model.is_empty() && agent_inference(db,iris).effort.is_empty()
+    let lead=begin_fixture(mut db)
+    assert db.tasks[0].model==ASTRA && db.tasks[0].effort=="medium"
+    receive(mut db,lead,1,Reply {action:"delegate",tasks:[Assignment {target:106,task:"Design the workflow"}]},1100)
+    assert claim(mut db,1110)>0
+    assert db.tasks[1].model==ASTRA && db.tasks[1].effort=="high" && valid_store(db)
+    assert set_option(mut db,"astra-roles","off").error.is_empty()
+    assert agent_inference(db,db.agents[1]).effort.is_empty() && db.tasks[1].effort=="high"
+}

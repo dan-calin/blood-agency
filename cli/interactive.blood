@@ -1,0 +1,200 @@
+namespace agencyctl
+
+priv const CHAT_HELP: str = """
+Enter sends a brief or queues it while this chat is busy. Start a slash-prefixed message with //.
+  /attach PATH  /clear     Attach a local image, document or text file, or clear the selection
+  /room ID                 Switch conversation
+  /mode team|direct|persistent
+  /recipients              Preview recipients, attachments and limits before sending
+  /rooms  /agents  /history  /runs  /files  /inbox  /brief
+  /answer ID TEXT          Reply to a decision
+  /queue  /unqueue ID      List or remove waiting messages
+  /steer RUN TEXT          Redirect a live run
+  /pause ID  /resume ID  /stop ID  /show ID
+  /help  /quit
+"""
+
+priv struct Conversation {
+    picks:Vec<agency.Picked>=[]
+    room:u64=0
+    mode:str="team"
+    label:str=""
+    standalone:bool=false
+}
+
+priv fn select_room(mut c:Conversation,db:agency.Store,id:u64) -> bool {
+    let .Some(index)=agency.find_room(db,id) else { return false }
+    let room=db.rooms[index]
+    if room.archived { return false }
+    let .Some(p)=agency.find_project(db,room.project) else { return false }
+    if db.projects[p].archived { return false }
+    c.room=id
+    c.standalone=room.direct>0
+    c.label="${db.projects[p].name} / ${room.name}"
+    true
+}
+
+priv fn mode_ok(mode:str) -> bool { mode=="team" || mode=="direct" || mode=="persistent" }
+
+priv fn parse_line(mut c:Conversation,home:str,input:str) -> Vec<str>
+    needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio } {
+    let line=input.trim()
+    if line.is_empty() { return [] }
+    let words=std.text.split_whitespace(line)
+    let cmd=words[0].clone()
+    let arg1=arg(words,1)
+    if cmd=="/exit" || cmd=="/quit" { return [] }
+    if cmd=="/help" { emit(CHAT_HELP);return [] }
+    if cmd=="/recipients" {
+        let state=agency.open_store(home)
+        if !state.error.is_empty() { emit(state.error);return [] }
+        let _=print_sharing(agency.sharing(state.db,c.room,0,c.mode,c.picks),false)
+        return []
+    }
+    if cmd=="/clear" { c.picks=[];emit("Attachments cleared.");return [] }
+    if cmd=="/attach" {
+        let path=line[cmd.len()..line.len()].trim()
+        if path.len()>=2 && path.starts_with("\"") && path.ends_with("\"") { path=path[1..path.len()-1].clone() }
+        if path.is_empty() { emit("Use /attach PATH.");return [] }
+        let file=agency.pick_file(path,agency.bytes_left(c.picks))
+        let name=file.file.name.clone()
+        let issue=agency.add_pick(mut c.picks,move file)
+        if !issue.is_empty() { emit(issue) } else { emit("Attached $name · ${agency.file_size(agency.bytes_left(c.picks))} available") }
+        return []
+    }
+    if cmd=="/room" {
+        if !c.picks.is_empty() { emit("Send or /clear attachments before switching rooms.");return [] }
+        let state=agency.open_store(home)
+        if !state.error.is_empty() || !select_room(mut c,state.db,agency.number(arg1)) { emit("Unknown or closed room. Try /rooms.") }
+        return []
+    }
+    if cmd=="/mode" {
+        if c.standalone { emit("This chat is direct. Switch to a project channel for team modes.") }
+        else if mode_ok(arg1) { c.mode=arg1.clone() }
+        else { emit("Use /mode team, /mode direct or /mode persistent.") }
+        return []
+    }
+    let args:Vec<str>=[]
+    if cmd.starts_with("/") && !cmd.starts_with("//") {
+        match cmd {
+            "/rooms" | "/agents" | "/history" | "/runs" | "/files" | "/inbox" | "/brief" | "/projects" | "/tasks" | "/settings" => {
+                args.push(cmd.replace("/",""))
+                if cmd=="/history" { args.push("${c.room}") }
+            }
+            "/queue" => args=["queue"]
+            "/answer" | "/steer" => {
+                if words.len()<3 || (words.len()==3 && words[2]=="-") { emit("Use $cmd ID TEXT.");return [] }
+                args=[cmd.replace("/",""),arg1.clone(),std.text.join(words.slice(2,words.len())," ")]
+            }
+            "/pause" | "/stop" | "/resume" | "/show" | "/unqueue" => args=[cmd.replace("/",""),arg1.clone()]
+            _ => { emit("Unknown chat command. Try /help.");return [] }
+        }
+    } else {
+        let body=if line.starts_with("//") { line[1..line.len()].clone() } else { line.clone() }
+        if body=="-" { emit("For stdin, use agency send outside interactive chat.");return [] }
+        args=["send","${c.room}",body.clone(),"--mode",c.mode.clone()]
+    }
+    move args
+}
+
+// The foreground is the sole store writer. A second Blood task only reads
+// terminal lines. It has no access to the workspace or the active processes.
+priv fn incoming(lines:std.sync.Channel<str>) -> u8 needs {std.sys.Stdio} {
+    defer std.sync.Channel.close(lines)
+    let buffer=std.bytes.Bytes.new()
+    loop {
+        let data=std.bytes.Bytes.new()
+        let .Ok(n)=try std.sys.Stdio.read_in(mut data) else { return 1 }
+        for b in data.view_of() {
+            if b==10 {
+                let .Ok(line)=try buffer.to_str() else { return 2 }
+                buffer.clear()
+                if line.trim()=="/quit" || line.trim()=="/exit" { return 0 }
+                if lines.send(move line).is_err() { return 0 }
+            } else if b!=13 {
+                if buffer.len()>=agency.MAX_TEXT { return 3 }
+                buffer.push_byte(b)
+            }
+        }
+        if n==0 {
+            if buffer.len()>0 {
+                let .Ok(last)=try buffer.to_str() else { return 2 }
+                if last.trim()!="/quit" && last.trim()!="/exit" { let _=lines.send(move last) }
+            }
+            return 0
+        }
+    }
+}
+
+// While active, pump drains a few owner messages at a time. Limit the
+// batch to keep input floods from delaying provider I/O and budget checks.
+priv fn live_input(mut c:Conversation,lines:std.sync.Channel<str>,mut db:agency.Store,mut rt:agency.Runtime)
+    needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    for _ in 0..4u64 {
+        let .Ok(line)=lines.try_recv() else { break }
+        let args=parse_line(mut c,rt.home,line)
+        if args.is_empty() { continue }
+        let issue=argument_issue(args)
+        if !issue.is_empty() { emit(issue);continue }
+        if read_only(args[0]) { let _=read(db,args,rt.home);continue }
+        let outcome=apply_chat(mut c,mut db,args,agency.now(),rt.home)
+        if !outcome.error.is_empty() { emit(outcome.error);continue }
+        rt.dirty=true
+        if !agency.flush(mut db,mut rt) { return }
+        written(mut c,db,args[0],outcome.id)
+    }
+}
+
+priv fn apply_chat(mut c:Conversation,mut db:agency.Store,args:Vec<str>,at:u64,home:str) -> agency.Outcome
+    needs {std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Process} {
+    let op=args[0]
+    if c.room==0 || (op!="send" && op!="steer") { return modify(mut db,args,at,home) }
+    if op=="steer" {
+        let id=by_id(args,1)
+        let .Some(i)=agency.find_mission(db,id) else { return agency.problem("Run not found.") }
+        let m=db.missions[i].clone()
+        if m.room!=c.room { return agency.problem("Switch to the run's room before steering it.") }
+        return agency.submit_files(mut db,home,c.room,m.agent,m.mode,args[2],c.picks,id,at)
+    }
+    agency.submit_files(mut db,home,c.room,0,c.mode,args[2],c.picks,0,at)
+}
+
+priv fn written(mut c:Conversation,db:agency.Store,op:str,id:u64) needs {std.sys.Stdio} {
+    if op=="send" || op=="steer" { c.picks=[] }
+    if op=="send" && agency.queue_index(db,id).is_some() { emit("Queued · $id") }
+    else if op!="work" { emit("$op · $id") }
+}
+
+priv fn interactive(args:Vec<str>,home:str,lines:std.sync.Channel<str>) -> u8
+    needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Stdio,std.tasks.Tasks,std.os.Libc} {
+    let issue=argument_issue(args)
+    if !issue.is_empty() { return error(issue) }
+    if !agency.prepare_home(home) { return error("Cannot open your local workspace.") }
+    let loaded=agency.open_store(home)
+    if !loaded.error.is_empty() { return error(loaded.error) }
+    let first=if arg(args,1).is_empty() { agency.room_for(loaded.db,agency.first_project(loaded.db)) } else { by_id(args,1) }
+    let c=Conversation { room:first,mode:opt(args,"--mode","team") }
+    if !mode_ok(c.mode) { return error("Choose team, direct or persistent.") }
+    if !select_room(mut c,loaded.db,first) { return error("Unknown or closed room. Run agency rooms or agency rooms --closed.") }
+    let status:u8=0
+    scope {
+        let worker=fork { incoming(lines) }
+        let startup=true
+        loop {
+            let mode=if c.standalone { "direct" } else { c.mode.clone() }
+            let prompt="\n${c.label} [$mode] > "
+            if startup {
+                terminal_intro(loaded.db.settings,lines,prompt)
+                startup=false
+            } else { std.sys.Stdio.write_out(prompt) ?? () }
+            let .Ok(line)=try lines.recv() else { break }
+            let action=parse_line(mut c,home,line)
+            if !action.is_empty() { let _=run(action,home,mut c,lines) }
+        }
+        status=std.tasks.Task.join_ok(move worker)
+    }
+    if status==1 { return error("Could not read terminal input.") }
+    if status==2 { return error("Use UTF-8 terminal input.") }
+    if status==3 { return error("A message exceeds the 20 MB limit.") }
+    0
+}

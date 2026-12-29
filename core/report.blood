@@ -1,0 +1,30 @@
+namespace agency
+
+pub fn report(db: Store, id: u64) -> str {
+    let .Some(i) = find_mission(db, id) else { return "" }
+    let m = db.missions[i]
+    let text = "# ${compact(m.goal, 100)}\n\nRun $id · ${m.status} · ${m.mode} · ${call_usage(m)}\n\n"
+    text.push("## Brief\n\n${m.goal}\n\n")
+    if !m.result.is_empty() { text.push("## Outcome\n\n${m.result}\n\n") }
+    if !m.checkout.is_empty() {
+        text.push("## Repository\n\nBase ${m.base} · ${m.checkout} · ${m.verification}\n\n")
+    }
+    text.push("## Work log\n\n")
+    for t in db.tasks {
+        if t.mission != id { continue }
+        text.push("- ${name_of(db, t.agent)} · ${t.kind} · ${t.status} · ${t.elapsed} ms · ${compact(t.prompt, 140)}\n")
+        if !t.web_entry.is_empty() {
+            let receipt=if !m.web_checks { "Disabled for this run" } else if t.web_result.is_empty() { "Not tested" } else { t.web_result.clone() }
+            text.push("  - Browser · ${t.web_entry} · $receipt\n")
+            if !t.visual_result.is_empty() { text.push("  - Design · ${t.visual_result}\n") }
+        }
+        for f in db.artifacts { if f.task == t.id { text.push("  - ${f.name} · ${f.verified}\n") } }
+    }
+    for q in db.inbox {
+        if find_task(db, q.task) is .Some(t) && db.tasks[t].mission == id {
+            let outcome = if q.resolved { q.answer.clone() } else { "Waiting for owner" }
+            text.push("\n### Decision ${q.id}\n\n${q.question}\n\n$outcome\n")
+        }
+    }
+    move text
+}

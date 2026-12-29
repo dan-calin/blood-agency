@@ -1,0 +1,80 @@
+namespace agency
+
+priv fn delivery_fixture(mut db:Store,room:u64,who:u64,with_file:bool,text:str,at:u64) -> u64 {
+    // These fixtures exercise link matching, independently of the live browser.
+    db.projects[0].web_checks=false
+    let result=send_message(mut db,room,who,if room==101 { "team" } else { "direct" },"Review",at)
+    assert result.error.is_empty()
+    let task=claim(mut db,at+1)
+    assert task>0
+    let reply=Reply {text:text.clone()}
+    if with_file { reply.files=[FileDraft {name:"Atlas.html",body:"<p>Example</p>"}] }
+    receive(mut db,task,1,reply,at+2)
+    task
+}
+
+test "saved and legacy links stay with a conversation across runs and exact task references disambiguate" {
+    let db=agency_store()
+    let first=delivery_fixture(mut db,101,102,true,"Created",1000)
+    let a=db.artifacts[0].id
+    assert db.posts[1].task==first && db.posts[1].deliveries==[a]
+    let _=delivery_fixture(mut db,101,102,false,"Here is [your file](Atlas.html).",1100)
+    assert db.posts[3].deliveries==[a]
+    let _=delivery_fixture(mut db,101,102,true,"Atlas.html updated.",1200)
+    let b=db.artifacts[1].id
+    assert db.posts[5].deliveries==[b]
+    let _=delivery_fixture(mut db,101,102,false,"See the two Atlas.html files.",1300)
+    assert db.posts[7].deliveries==[a,b]
+    let _=delivery_fixture(mut db,101,102,false,"From task #$first, open Atlas.html",1400)
+    assert db.posts[9].deliveries==[a]
+    let legacy=db.posts[9].clone()
+    legacy.task=0
+    legacy.deliveries=[]
+    assert delivery_ids(db,legacy)==[a]
+    legacy.body="File old-Atlas.html, Atlas.html.bak and #${first}0."
+    assert delivery_ids(db,legacy).is_empty()
+    let room=room_create(mut db,100,104,"Other chat").id
+    let _=delivery_fixture(mut db,room,104,false,"Atlas.html, task #$first",1500)
+    assert db.posts[11].deliveries.is_empty()
+    assert !recent_deliveries(db,room).contains("Atlas.html")
+    assert valid_store(std.json.decode<Store>(std.json.encode(db))?)
+    db.posts[11].deliveries=[a]
+    assert !valid_store(db)
+    assert delivery_ids(db,db.posts[11]).is_empty()
+}
+
+test "an explicit task wins over a new same-name file and other names remain available" {
+    let db=agency_store()
+    let first=delivery_fixture(mut db,101,102,true,"Earlier",1000)
+    let a=db.artifacts[0].id
+    let result=send_message(mut db,101,102,"team","Second review",1200)
+    assert result.error.is_empty()
+    let task=claim(mut db,1201)
+    receive(mut db,task,1,Reply {text:"Open the earlier Atlas.html from task #$first and see Notes.txt.",files:[
+        FileDraft {name:"Atlas.html",body:"New copy"},
+        FileDraft {name:"Notes.txt",body:"Comments"}
+    ]},1202)
+    let p=db.posts[3]
+    let c=db.artifacts[2].id
+    assert p.deliveries==[a,c]
+    let legacy=p.clone()
+    legacy.task=0
+    legacy.deliveries=[]
+    assert delivery_ids(db,legacy)==[a,c]
+    assert delivery_ids(std.json.decode<Store>(std.json.encode(db))?,p)==[a,c]
+}
+
+test "new team handoffs and final answers link recorded files without needing any magic syntax" {
+    let db=agency_store()
+    db.projects[0].web_checks=false
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"delegate",tasks:[Assignment {target:104,task:"Build a web page"}]},1100)
+    let dev=claim(mut db,1120)
+    receive(mut db,dev,1,Reply {text:"Complete",files:[FileDraft {name:"Atlas.html",body:"<h1>Hello</h1>"}]},1140)
+    assert claim(mut db,1150)==lead
+    receive(mut db,lead,2,Reply {text:"Ready"},1160)
+    let id=db.artifacts[0].id
+    assert db.posts[1].task==dev && db.posts[2].task==dev
+    assert db.posts[2].deliveries==[id] && db.posts[3].deliveries==[id]
+    assert db.posts[3].task==lead && valid_store(db)
+}

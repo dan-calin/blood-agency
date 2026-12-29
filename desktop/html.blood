@@ -1,0 +1,38 @@
+namespace studio
+
+priv fn sync_render(mut s:State,mut window:ui.Window) -> bool needs {ui.WindowHost} {
+    if s.side.html.phase=="shown" { return false }
+    if !s.html_image.is_none() {
+        window.release_image(s.html_image)
+        s.html_image=ui.ImageId.none()
+    }
+    if s.side.html.phase!="image" { return false }
+    if (try image.decode(s.side.html.png,image.Caps {max_pixels:3000000})) is .Ok(src) {
+        let w=src.w.to_u64()
+        let h=src.h.to_u64()
+        if w>0 && h>0 {
+            s.html_image=window.upload_image(src.pixels,w,h)
+            if !s.html_image.is_none() {
+                s.side.html=agency.HtmlPreview {phase:"shown",width:w,height:h}
+                return true
+            }
+        }
+    }
+    s.side.html=agency.HtmlPreview {phase:"error",error:"Unable to display this preview. The source is still available."}
+    true
+}
+
+priv fn html_panel(s:State,mut v:ui.View<Msg>,width:f32) {
+    let item=s.side.html
+    if item.phase=="shown" && !s.html_image.is_none() {
+        let w=std.num.max<f32>(160.0,width-4.0)
+        if s.side.app && s.side.mobile { w=std.num.min<f32>(w,390.0) }
+        v.image("render",ui.Size {w,h:w*item.height.to_f32()/item.width.to_f32()},s.html_image)
+        v.describe_image("Static preview of this page")
+        if s.side.app { paragraph(mut v,"scripts","Offline snapshot · ${item.width} × ${item.height}. Use Open app to interact.",12.5,MUTE) }
+        else { paragraph(mut v,"scripts","Static preview. Scripts and external resources are disabled.",12.5,MUTE) }
+    } else if item.phase=="error" {
+        paragraph(mut v,"unavailable",item.error,13.0,AMBER)
+        if !s.side.app { paragraph(mut v,"source",review_text(agency.cut(s.side.body,s.side.limit)),13.0,SUB) }
+    } else { paragraph(mut v,"loading","Rendering a local preview…",14.0,MUTE) }
+}

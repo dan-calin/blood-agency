@@ -1,0 +1,61 @@
+namespace studio
+
+priv fn review_eligible(db:agency.Store,project:u64,a:agency.Agent) -> bool {
+    if a.project!=project || !a.active { return false }
+    let .Some(i)=agency.find_provider(db,a.provider) else { return false }
+    db.providers[i].enabled
+}
+
+priv fn review_setup(mut s:State) {
+    if s.form.page!="project" || s.form.id==0 || !s.form.web_checks { return }
+    s.form.menu="visual"
+    s.form.candidate=s.form.reviewer
+    if s.form.candidate!=0 { return }
+    for a in s.db.agents {
+        if !review_eligible(s.db,s.form.id,a) { continue }
+        let role=agency.lower(a.role)
+        if role.contains("design") || role.contains("ux") || role.contains("artist") { s.form.candidate=a.id;return }
+    }
+}
+
+priv fn visual_setting(s:State,mut v:ui.View<Msg>) {
+    let reviewer=s.form.reviewer
+    v.col("visual",ui.Box {gap:6.0}) { mut v =>
+        v.row("heading",ui.Box.row(10.0)) { mut v =>
+            label(mut v,"label","AI visual review",14.0,TEXT,ui.FACE_SEMIBOLD)
+            badge(mut v,"state",if reviewer==0 { "Off" } else { "On" },if reviewer==0 { MUTE } else { GREEN })
+            v.space()
+            if reviewer!=0 { button(mut v,"off","Turn off",act("review-off")) }
+            button(mut v,"setup",if reviewer==0 { "Set up" } else { "Change" },act("review-setup"))
+        }
+        paragraph(mut v,"help",if reviewer==0 { "Optional. Review browser screenshots with an agent after tests pass." }
+            else { "Send web screenshots to ${agency.visual_destination(s.db,reviewer)}. Save changes to apply." },13.0,MUTE)
+    }
+}
+
+priv fn visual_consent(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    paragraph(mut v,"info",agency.VISUAL_SCOPE,14.0,TEXT)
+    paragraph(mut v,"cycle","The reviewer can request up to three changes. Your team makes one correction pass and repeats the browser tests. You decide what to accept.",13.5,SUB)
+    rule(mut v)
+    label(mut v,"label","Who should review the screenshots?",14.5,TEXT,ui.FACE_SEMIBOLD)
+    v.col("people",ui.Box {gap:6.0}) { mut v =>
+        for a in s.db.agents {
+            if !review_eligible(s.db,f.id,a) { continue }
+            choice(mut v,"reviewer-${a.id}","${agency.compact(a.name,16)}  ·  ${agency.compact(a.role,23)}  ·  ${agency.compact(agency.provider_name(s.db,a.provider),16)}",a.id==f.candidate,act("review-choice",a.id))
+        }
+    }
+    paragraph(mut v,"off","Only new runs in this project. Turn off in Edit project to prevent future requests. Images already sent cannot be recalled.",13.0,MUTE)
+}
+
+// The actual destination stays next to the opt-in action, even when the
+// candidate list scrolls beyond the dialog on a small display.
+priv fn visual_footer(s:State,mut v:ui.View<Msg>) {
+    let candidate=s.form.candidate
+    v.col("review-target",ui.Box {pad:ui.Insets.xy(24.0,7.0)}) {mut v =>
+        let route=if candidate!=0 {"Send screenshots to ${agency.visual_destination(s.db,candidate)}."}
+            else {"Select an active agent with an enabled provider."}
+        paragraph(mut v,"route",route,13.5,AMBER)
+        v.describe_live_polite()
+    }
+}

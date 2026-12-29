@@ -1,0 +1,9 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "core", "cli", "desktop", "documents", "pkg/xml", "pkg/zip",
+        "pkg/abi", "pkg/color", "pkg/gpu", "pkg/image", "pkg/motion", "pkg/verify",
+        "pkg/ui", "pkg/ui/app", "pkg/ui/desktop", "pkg/ui/authority", "pkg/ui/doc",
+        "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"
+    ]
+}

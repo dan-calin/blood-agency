@@ -1,0 +1,355 @@
+namespace studio
+
+test "switching chats restores an active run without rerouting a private draft" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let other=agency.room_create(mut s.db,100,104,"Drafts").id
+    let run=agency.send_message(mut s.db,101,102,"persistent","Keep testing",102).id
+    open_room(mut s,other)
+    open_room(mut s,101)
+    assert may_steer(s,run) && s.mode=="persistent"
+    s.recipient=104
+    s.mode="direct"
+    s.draft="Private"
+    open_room(mut s,other)
+    open_room(mut s,101)
+    assert s.draft=="Private" && s.recipient==104 && s.mode=="direct"
+    assert !may_steer(s,run)
+}
+
+test "only the first mic click needs setup, a single Enter sends once or queues" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.voice_ok=true
+    s.has_turbo=true
+    s.draft="Context"
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let composer=work_area().child("chat").child("dock").child("composer")
+    let mic=composer.child("toolbar").child("dictate")
+    assert click_node(mut scene,mut s,mic)
+    assert s.form.page=="voice" && !agency.voice_busy(s.voice)
+    let modal=ui.key("root").child("dialog").child("modal-voice")
+    assert click_node(mut scene,mut s,modal.child("body").child("provider").child("model"))
+    assert s.form.flag && !s.db.settings.voice_turbo
+    assert click_node(mut scene,mut s,modal.child("body").child("languages").child("ro"))
+    assert s.form.role=="ro" && s.db.settings.voice_language.is_empty()
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.voice.phase=="start" && s.voice.turbo && s.voice.language=="ro"
+    assert s.form.page.is_empty() && s.rt.dirty && s.db.settings.voice_language=="ro"
+    s.voice.phase="listening"
+    s.voice.partial="Bună ziua"
+    assert voice_preview(s)=="Context Bună ziua" && s.draft=="Context"
+    s.voice.partial="Bună diminea"
+    assert voice_preview(s)=="Context Bună diminea" && s.db.posts.is_empty()
+    s.voice.level=27
+    s.now+=4500
+    scene.invalidate()
+    frame(mut scene,s)
+    assert scene.rect_of(composer.child("recording")).is_some()
+    assert scene.rect_of(composer.child("live-transcript")).is_some()
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.voice.phase=="finish" && s.voice_intent=="send"
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.db.missions.is_empty()
+    s.voice.phase="ready"
+    s.voice.transcript="Bună dimineața"
+    finish_voice(mut s)
+    finish_voice(mut s)
+    assert s.db.posts.len()==1 && s.db.posts[0].body=="Context Bună dimineața"
+    assert s.db.queue.is_empty() && s.draft.is_empty() && s.voice.phase.is_empty()
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,mic)
+    assert s.form.page.is_empty() && s.voice.phase=="start" && s.voice.turbo && s.voice.language=="ro"
+    s.voice.phase="listening"
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    s.voice.phase="ready"
+    s.voice.transcript="Următorul mesaj"
+    finish_voice(mut s)
+    assert s.db.queue.len()==1 && s.db.queue[0].text=="Următorul mesaj"
+}
+
+test "voice settings survive restart, cancel discards unsaved changes and saving never records" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.voice_ok=true
+    tap(mut s,"dictate",0)
+    tap(mut s,"cancel",0)
+    assert s.db.settings.voice_language.is_empty()
+    tap(mut s,"settings",0)
+    tap(mut s,"form-voice",0)
+    tap(mut s,"lang-en",0)
+    tap(mut s,"voice-save",0)
+    assert s.page=="settings" && s.db.settings.voice_language=="en" && !agency.voice_busy(s.voice)
+    tap(mut s,"form-voice",0)
+    tap(mut s,"lang-ro",0)
+    tap(mut s,"cancel",0)
+    let next=initial(s.db.clone(),"qa",200)
+    next.voice_ok=true
+    tap(mut next,"dictate",0)
+    assert next.voice.phase=="start" && next.voice.language=="en" && next.form.page.is_empty()
+    tap(mut next,"voice-send",0)
+    next.voice.phase="listening"
+    finish_voice(mut next)
+    assert next.voice.phase=="finish"
+    next.voice.phase=""
+    next.voice.error="No speech detected."
+    finish_voice(mut next)
+    assert next.db.missions.is_empty() && !next.error.is_empty()
+}
+
+test "dictation keeps the draft and files safe on Escape, import, Edit first, timeout or navigation" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.voice_ok=true
+    s.draft="Context"
+    let _=agency.configure_voice(mut s.db,"auto",false)
+    paste_text(mut s,"one\ntwo\nthree\nfour\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17")
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    tap(mut s,"dictate",0)
+    s.voice.phase="listening"
+    s.voice.partial="This must never be sent"
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.voice.partial.is_empty()
+    assert !agency.voice_busy(s.voice) && s.draft=="Context" && s.picks.len()==1
+    for mode in ["import","review","timeout","cancel","navigate","changed"] {
+        if mode=="import" { accept_audio(mut s,"audio.wav") }
+        else { tap(mut s,"dictate",0) }
+        s.voice.phase="listening"
+        if mode=="review" { tap(mut s,"voice-edit",0) }
+        if mode!="timeout" { tap(mut s,"voice-send",0) }
+        if mode=="cancel" { tap(mut s,"cancel",0) }
+        if mode=="navigate" { tap(mut s,"settings",0) }
+        if mode=="changed" { s.recipient=104 }
+        s.voice.phase="ready"
+        s.voice.transcript="Speech"
+        finish_voice(mut s)
+        if mode=="import" || mode=="review" || mode=="timeout" { assert s.draft=="Context Speech" }
+        else { assert s.draft=="Context" }
+        assert s.picks.len()==1 && s.req.is_empty() && s.db.missions.is_empty()
+        s.draft="Context"
+        s.page="chat"
+    }
+}
+
+test "mouse drag replaces a UTF-8 range in either direction and stops on release" {
+    for reverse in [false,true] {
+        let s=initial(agency.agency_store(),"qa",100)
+        let scene=ui.Scene.open<Msg>(2048,1000.0,710.0)
+        frame(mut scene,s)
+        let message=work_area().child("chat").child("dock").child("composer").child("message")
+        assert click_node(mut scene,mut s,message)
+        input_event(mut scene,mut s,.Commit {text:"Încearcă să selectezi câteva cuvinte"})
+        let .Some(b)=scene.rect_of(message) else { assert false;return }
+        let left=b.x+1.0
+        let right=b.x+108.0
+        let start=if reverse {right} else {left}
+        let end=if reverse {left} else {right}
+        let y=b.y+b.h*0.5
+        input_event(mut scene,mut s,.Down {x:start,y})
+        input_event(mut scene,mut s,.Move {x:end,y})
+        input_event(mut scene,mut s,.Up {x:end,y})
+        input_event(mut scene,mut s,.Move {x:b.x+b.w,y})
+        if reverse {
+            input_event(mut scene,mut s,.Key {key:.Char {ch:'v'},mods:ui.Mods {cmd:true}})
+            capture_paste_selection(mut s,scene)
+            paste_text(mut s,"NEW ")
+        } else {
+            input_event(mut scene,mut s,.Commit {text:"NEW "})
+        }
+        assert s.draft.starts_with("NEW ") && s.draft.ends_with("cuvinte") && !s.draft.contains("Încearcă")
+    }
+}
+
+test "native Ctrl V reaches the raw clipboard handler before the single line editor" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    let composer=work_area().child("chat").child("dock").child("composer")
+    assert click_node(mut scene,mut s,composer.child("message"))
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'v'},mods:ui.Mods {cmd:true}})
+    assert s.req=="paste-message" && s.pending_room==s.room
+}
+
+test "the message field turns a long paste into an editable file and keeps it private to the draft" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let dm=agency.room_create(mut s.db,100,104,"One").id
+    let text="Țară\n"
+    for i in 0..40u64 { text.push("Rând $i\n") }
+    s.draft="Before after"
+    s.entry.set(s.draft)
+    s.entry.select(7,7)
+    paste_text(mut s,text)
+    assert s.draft=="Before after" && s.picks.len()==1
+    assert s.picks[0].file.owner_text && s.picks[0].file.name.ends_with(".txt")
+    assert std.text.from_utf8_slice(s.picks[0].data)?==text
+    assert review_text("Label\t43\nNext")=="Label    43\nNext"
+    open_room(mut s,dm)
+    assert s.draft.is_empty() && s.picks.is_empty()
+    open_room(mut s,101)
+    assert s.picks.len()==1 && s.draft=="Before after"
+    tap(mut s,"preview-pick",0)
+    assert s.form.page=="draft" && s.form.body==text
+    change(mut s,"body","Editat.")
+    tap(mut s,"save",0)
+    assert std.text.from_utf8_slice(s.picks[0].data)?=="Editat."
+    tap(mut s,"remove-pick",0)
+    assert s.picks.is_empty() && s.db.missions.is_empty()
+}
+
+test "Show in text field expands only the selected card with its exact line breaks" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    let text="Project notes\r\n"
+    for i in 0..99u64 { text.push("Țară $i\tline\r\n") }
+    paste_text(mut s,text)
+    paste_text(mut s,"${text}next")
+    assert s.draft.is_empty() && s.picks.len()==2
+    let composer=work_area().child("chat").child("dock").child("composer")
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,composer.child("attached").child("pick-0").child("details").child("show"))
+    assert s.draft==text && s.entry.value==text && s.picks.len()==1
+    assert s.db.missions.is_empty()
+    assert click_node(mut scene,mut s,composer.child("attached").child("pick-0").child("details").child("show"))
+    assert s.picks.is_empty() && s.draft=="${text}${text}next"
+}
+
+test "short paste respects UTF-8 selection, line breaks and attachment editor boundaries" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.draft="Țaț"
+    s.entry.set(s.draft)
+    s.entry.select(2,3)
+    paste_text(mut s,"X\r\n\tY")
+    assert s.draft=="ȚX\r\n\tYț"
+    s.draft="a b"
+    s.entry.set(s.draft)
+    s.entry.select(1,2)
+    paste_text(mut s,"\n")
+    assert s.draft=="a\nb"
+    s.entry.select(1,2)
+    paste_text(mut s,"\n\u{85}")
+    assert s.draft=="a  b"
+    tap(mut s,"form-draft",0)
+    prepare_writing(mut s)
+    writing_select(mut s.writing,s.form.body,s.form.body.len(),false)
+    writing_insert(mut s,"Secret")
+    assert s.form.body=="a  bSecret"
+    tap(mut s,"cancel",0)
+    assert s.writing.doc.text().is_empty() && s.draft=="a  b"
+}
+
+test "editing an extract cannot invalidate another file or discard the edit" {
+    let s=initial(agency.agency_store(),"qa",100)
+    add_local(mut s,agency.picked("one.pdf.txt",std.bytes.of_str("Start")))
+    add_local(mut s,agency.picked("two.docx.txt",std.bytes.of_str("Other")))
+    tap(mut s,"preview-pick",0)
+    let text="0123456789"
+    for i in 0..21u64 { let copy=text.clone(); text.push(copy) }
+    text.push("!")
+    assert text.len()==agency.MAX_TEXT+1
+    change(mut s,"body",text.clone())
+    tap(mut s,"save",0)
+    assert !s.error.is_empty() && s.form.page=="draft" && s.form.body==text
+    assert std.text.from_utf8_slice(s.picks[0].data)?=="Start"
+    change(mut s,"body","Fără note")
+    tap(mut s,"save",0)
+    assert s.form.page.is_empty() && s.error.is_empty()
+    assert std.text.from_utf8_slice(s.picks[0].data)?=="Fără note"
+    assert std.text.from_utf8_slice(s.picks[1].data)?=="Other"
+}
+
+test "copy returns the actual Message.txt and never the contents of other files" {
+    provide { std.sys.MemFs } {
+        let db=agency.agency_store()
+        let text="Ședință\n"
+        for i in 0..24u64 { text.push("Rândul $i\tcu spații.\n") }
+        let picks:Vec<agency.Picked>=[agency.picked("Document.docx.txt",std.bytes.of_str("Not part of the message"))]
+        let sent=agency.submit_files(mut db,"home",101,102,"team",text,picks,0,100)
+        assert sent.error.is_empty() && !has_caption(db.posts[0])
+        assert (copied_message("home",db.posts[0]) ?? "")==text
+        db.posts[0].body="Question"
+        assert (copied_message("home",db.posts[0]) ?? "")=="Question\n\n$text"
+        assert copied_message("elsewhere",db.posts[0]).is_none()
+    }
+}
+
+test "the editor stays under the pointer when the composer starts queueing" {
+    for width in [840.0f32,1320.0] {
+        let s=initial(agency.agency_store(),"qa",100)
+        let height=if width==840.0 {580.0f32} else {850.0f32}
+        let scene=ui.Scene.open<Msg>(2048,width,height)
+        let dock=work_area().child("chat").child("dock")
+        let editor=dock.child("composer").child("message")
+        s.draft="First"
+        frame(mut scene,s)
+        let .Some(before)=scene.rect_of(editor) else {assert false;return}
+        s.picks.push(agency.picked("note.txt",std.bytes.of_str("note"),false))
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(attached)=scene.rect_of(editor) else {assert false;return}
+        assert attached.y==before.y
+        s.picks=[]
+        tap(mut s,"send",0)
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(after)=scene.rect_of(editor) else {assert false;return}
+        assert after.y==before.y && before.h==after.h
+        assert click_node(mut scene,mut s,dock.child("queue-info").child("sharing"))
+        assert s.form.page=="sharing"
+    }
+}
+
+test "Enter queues, Steer redirects the active run and the queue can promote or remove" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    let composer=work_area().child("chat").child("dock").child("composer")
+    let toolbar=composer.child("toolbar")
+    s.draft="First"
+    tap(mut s,"send",0)
+    let run=s.run
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,composer.child("message"))
+    input_event(mut scene,mut s,.Commit {text:"Later"})
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.db.queue.len()==1 && s.db.missions.len()==1
+    assert s.db.queue[0].text=="Later" && s.draft.is_empty()
+    s.draft="Urgent change"
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,toolbar.child("steer"))
+    assert s.db.posts[1].body=="Urgent change" && s.db.posts[1].kind=="steer"
+    s.draft="Remove"
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,toolbar.child("send"))
+    assert s.db.queue.len()==2
+    let first=s.db.queue[0].id
+    let second=s.db.queue[1].id
+    let dock=work_area().child("chat").child("dock")
+    assert click_node(mut scene,mut s,dock.child("queue"))
+    let list=ui.key("root").child("dialog").child("modal-queue").child("body")
+    assert click_node(mut scene,mut s,list.child("queued-$second").child("head").child("delete"))
+    assert s.db.queue.len()==1
+    assert click_node(mut scene,mut s,list.child("queued-$first").child("head").child("steer"))
+    assert s.db.queue.is_empty() && s.db.posts[2].body=="Later" && s.db.posts[2].mission==run
+    assert s.db.missions.len()==1 && s.form.page.is_empty() && s.rt.dirty
+}
+
+test "posted file pages open the right item past the first ten and binary drafts have a reader" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(4096,1200.0,850.0)
+    let files:Vec<agency.Attachment>=[]
+    for i in 0..12u64 {
+        files.push(agency.Attachment {name:"item-$i.bin",mime:"application/octet-stream",size:8})
+    }
+    s.db.posts.push(agency.Post {id:198,room:s.room,kind:"user",body:"Inspect these files.",at:100,files:move files})
+    frame(mut scene,s)
+    let entry=work_area().child("chat").child("history-101").child("post-198").child("entry")
+    assert click_node(mut scene,mut s,entry.child("all-files"))
+    assert s.form.page=="attached" && s.form.id==198 && s.form.section==0
+    let list=ui.key("root").child("dialog").child("modal-attached").child("body")
+    assert click_node(mut scene,mut s,list.child("file-pages").child("next"))
+    assert s.form.section==1
+    assert click_node(mut scene,mut s,list.child("file-11"))
+    assert s.req=="read-attachment" && s.pending_file.name=="item-11.bin"
+    tap(mut s,"cancel",0)
+    s.picks.push(agency.Picked {file:agency.Attachment {name:"local.bin",mime:"application/octet-stream",size:4},data:[0,1,2,3]})
+    tap(mut s,"preview-pick",0)
+    assert s.req=="inspect-pick" && s.req_id==0
+}

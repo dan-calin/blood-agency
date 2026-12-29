@@ -1,0 +1,52 @@
+namespace studio
+
+priv fn brief_page(s: State, mut v: ui.View<Msg>) {
+    heading(mut v,"Daily brief","Across all projects, including older open work. Direct chats are excluded.","Decisions","inbox")
+    let items=agency.brief(s.db,s.now)
+    if items.is_empty() { empty(mut v,"clock","No team activity","Team results from the last 24 hours will appear here."); return }
+    let complete:u64=0
+    let decisions:u64=0
+    let proposals:u64=0
+    for item in items {
+        if item.status=="done" { complete+=1 }
+        decisions+=item.decisions
+        proposals+=item.proposals
+    }
+    v.row("summary",ui.Box.row(10.0)) { mut v =>
+        badge(mut v,"period","Last 24 hours",SUB)
+        badge(mut v,"results","$complete done",GREEN)
+        badge(mut v,"pending",agency.count_label(decisions,"decision"),if decisions>0 { AMBER } else { MUTE })
+        badge(mut v,"memory",agency.count_label(proposals,"proposal"),MUTE)
+        v.space()
+        button(mut v,"copy","Copy brief",act("copy-brief"))
+    }
+    for i in 0..items.len() {
+        if i>=s.limit { button(mut v,"more","Show more",act("expand")); break }
+        let item=items[i]
+        let st=panel(mut v,RAIL,11.0,LINE)
+        v.col("run-${item.id}",ui.Box { gap:11.0,style:st,pad:ui.Insets.all(17.0) }) { mut v =>
+            v.row("top",ui.Box.row(9.0)) { mut v =>
+                icon(mut v,"project","project",ROSE)
+                label(mut v,"name",agency.compact(item.name,24),15.5,TEXT,ui.FACE_SEMIBOLD)
+                badge(mut v,"status",item.status,status_color(item.status))
+                v.space()
+                label(mut v,"time",relative_time(s.now,item.updated),12.5,MUTE)
+            }
+            paragraph(mut v,"goal",item.goal,14.5,TEXT)
+            if !item.summary.is_empty() { paragraph(mut v,"result",item.summary,14.0,SUB) }
+            if !item.verification.is_empty() {
+                paragraph(mut v,"checks",item.verification,13.5,if item.verification.starts_with("Passed") { GREEN } else { AMBER })
+            }
+            v.row("details",ui.Box.row(9.0)) { mut v =>
+                let who=agency.compact(item.lead,12)
+                let calls=agency.count_label(item.used,"call")
+                let files=agency.count_label(item.files,"file")
+                label(mut v,"meta","$who  ·  $calls  ·  $files",12.5,MUTE)
+                v.space()
+                if item.decisions>0 { button(mut v,"decide","Reply",act("reply-run",item.id),true) }
+                else if item.proposals>0 { button(mut v,"review","Memory",act("proposals",item.project)) }
+                button(mut v,"open","View run",act("run",item.id))
+            }
+        }
+    }
+}

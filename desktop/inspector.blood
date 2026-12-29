@@ -1,0 +1,383 @@
+namespace studio
+
+priv const LINK:u32=0x85bcff
+
+priv struct Inspector {
+    app:bool=false
+    mobile:bool=false
+    changes:bool=false
+    diff_page:u64=0
+    html:agency.HtmlPreview=agency.HtmlPreview {}
+    task:u64=0
+    file:u64=0
+    path:str=""
+    body:str=""
+    warning:str=""
+    notice:str=""
+    source:bool=false
+    wide:bool=false
+    limit:u64=12000
+}
+
+priv fn narrow_inspector(s:State,width:f32) -> bool {
+    s.side.task!=0 && (width<1280.0 || s.side.wide)
+}
+
+priv fn can_inspect(s:State,task:u64) -> bool {
+    let room=agency.task_room(s.db,task)
+    if room==0 || project_of(s.db,room)!=s.project { return false }
+    if s.page=="chat" { return s.room==room }
+    if s.page=="run" {
+        let .Some(i)=agency.find_task(s.db,task) else { return false }
+        return s.db.tasks[i].mission==s.run
+    }
+    s.page=="board" && (!s.board_room || s.room==room)
+}
+
+// Global search and direct launches may start in a different project. Open
+// its Board via the saved task, without reviving archived conversations.
+priv fn locate_work(mut s:State,id:u64,file:bool) -> bool {
+    let task=id
+    if file {
+        let .Some(i)=agency.find_artifact(s.db,id) else { return false }
+        task=s.db.artifacts[i].task
+    }
+    let .Some(t)=agency.find_task(s.db,task) else { return false }
+    let run=s.db.tasks[t].mission
+    if agency.find_mission(s.db,run).is_none() || !agency.project_open(s.db,project_of(s.db,agency.task_room(s.db,task))) { return false }
+    show_run(mut s,run)
+    s.page="board"
+    s.board_tab="runs"
+    s.board_limit=15
+    s.board_room=false
+    s.board_filter="#$task"
+    s.form=Form {}
+    if !can_inspect(s,task) { return false }
+    s.side=Inspector {task}
+    if file {
+        s.side.file=id
+        s.req_id=id
+        s.req="load-delivery"
+    }
+    true
+}
+
+priv fn start_at(mut s:State,args:Vec<str>) {
+    if args.len()==4 && args[0]=="--draft" {
+        // A launcher may prepare an editable message. It cannot queue or send
+        // anything, override an existing discussion, or restore a closed room.
+        if s.read_only { return }
+        let room=agency.number(args[1])
+        let .Some(r)=agency.find_room(s.db,room) else { s.error="Draft conversation not found.";return }
+        if s.db.rooms[r].archived || s.db.rooms[r].direct!=0 || !agency.project_open(s.db,s.db.rooms[r].project) ||
+            (args[2]!="team" && args[2]!="persistent") || args[3].trim().is_empty() || args[3].len()>2000 { s.error="Invalid project draft.";return }
+        open_room(mut s,room)
+        for p in s.db.posts { if p.room==room { return } }
+        if !s.draft.is_empty() || !s.picks.is_empty() || !s.db.queue.is_empty() { return }
+        s.mode=args[2].clone()
+        s.draft=args[3].clone()
+        prepare_editor(mut s.entry,s.draft)
+        s.focus=""
+        return
+    }
+    if args.len()!=2 || (args[0]!="--task" && args[0]!="--file") { return }
+    if !locate_work(mut s,agency.number(args[1]),args[0]=="--file") {
+        s.error="That item could not be found in this workspace."
+    }
+}
+
+priv fn side_action(mut s:State,key:str,id:u64) -> bool {
+    if delivery_action(mut s,key,id) { return true }
+    if key=="locate-file" || key=="locate-task" {
+        let _=locate_work(mut s,id,key=="locate-file")
+        return true
+    }
+    if key=="inspect-task" {
+        if can_inspect(s,id) {
+            s.side=Inspector {task:id,wide:s.side.wide}
+            s.form=Form {}
+        }
+        return true
+    }
+    if key=="inspect-file" {
+        let .Some(i)=agency.find_artifact(s.db,id) else { return true }
+        let f=s.db.artifacts[i]
+        if can_inspect(s,f.task) {
+            s.side=Inspector {task:f.task,file:id,wide:s.side.wide}
+            s.form=Form {}
+            s.req="load-delivery"
+            s.req_id=id
+        }
+        return true
+    }
+    if key=="board-runs" || key=="board-tasks" || key=="board-files" {
+        s.board_tab=key.replace("board-","")
+        s.board_limit=15
+        s.side=Inspector {}
+        return true
+    }
+    if key=="board-clear" { s.board_filter="";s.board_limit=15;s.side=Inspector {};return true }
+    if key=="board-scope" { s.board_room=!s.board_room;s.board_limit=15;s.side=Inspector {};return true }
+    if key=="board-more" { s.board_limit+=15;return true }
+    if key=="focus-board" { s.side=Inspector {};return true }
+    if s.side.task==0 { return false }
+    match key {
+        "side-close" => s.side=Inspector {}
+        "cancel" => if s.form.page.is_empty() { s.side=Inspector {} } else { return false }
+        "side-size" => s.side.wide=!s.side.wide
+        "side-source" => s.side.source=true
+        "side-preview" => s.side.source=false
+        "side-more" => s.side.limit+=12000
+        "side-copy" | "side-path" | "side-folder" | "load-delivery" => {
+            s.req=key.clone()
+            s.req_id=s.side.file
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn side_request(mut s:State,handle:u64,key:str) -> bool
+    needs {ui.WindowHost,ui.desktop.Host,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if key=="app-download" { download_project(mut s);return true }
+    if key!="load-delivery" && key!="side-path" && key!="side-copy" && key!="side-folder" { return false }
+    if s.req_id!=s.side.file || !can_inspect(s,s.side.task) { return true }
+    let .Some(i)=agency.find_artifact(s.db,s.side.file) else { return true }
+    let file=s.db.artifacts[i]
+    if file.task!=s.side.task { return true }
+    let path=if s.side.app { agency.app_path(s.rt.home,s.db,file) } else { agency.available_artifact(s.rt.home,s.db,file) }
+    s.side.path=path.clone()
+    s.side.notice=""
+    if key=="load-delivery" && s.side.app {
+        s.side.html=agency.app_preview(s.rt.home,s.db,file.id,s.side.mobile)
+        return true
+    }
+    if key=="load-delivery" && s.side.changes { return true }
+    if key=="load-delivery" {
+        s.side.body=file.body.clone()
+        s.side.warning=""
+        if !path.is_empty() {
+            let bytes=try std.sys.Fs.read_regular_bounded_nofollow(path,1048576)
+            if bytes is .Ok(data) && (try data.to_str()) is .Ok(text) {
+                if text!=file.body {
+                    s.side.body=move text
+                    s.side.warning="This file has changed since the run."
+                }
+            } else { s.side.warning="Cannot read the current file. Showing the saved snapshot." }
+        }
+        let name=agency.lower(file.name)
+        if name.ends_with(".html") || name.ends_with(".htm") { s.side.html=agency.html_preview(s.side.body) }
+    }
+    if path.is_empty() {
+        if key=="load-delivery" { s.side.warning="File unavailable on disk. Showing the saved snapshot." }
+        else { s.side.warning="File unavailable on disk. Reload to check again." }
+        if key!="side-copy" { return true }
+    }
+    if key=="side-folder" { show_in_folder(mut s,path,false) }
+    else if key=="side-copy" || key=="side-path" {
+        let text=if key=="side-path" { path.clone() } else { s.side.body.clone() }
+        s.side.notice=if ui.engine.host_clipboard_write(handle,text) {
+            if key=="side-path" { "Path copied" } else { "Contents copied" }
+        } else { "Could not access the clipboard." }
+    }
+    true
+}
+
+priv fn task_button(mut v:ui.View<Msg>,key:str,id:u64) {
+    let bg=hover(mut v,0,5.0)
+    v.row(key,ui.Box {w:.Hug,h:.Fixed(25.0),style:bg,align:.Center,pad:ui.Insets.xy(4.0,0.0)}) { mut v =>
+        label(mut v,"id","Task #$id",12.5,LINK,ui.FACE_MEDIUM)
+    }
+    v.on_click(act("inspect-task",id))
+    context_target(mut v,"task",id)
+    v.describe_click_label("Open task #$id")
+}
+
+priv fn delivery_link(s:State,mut v:ui.View<Msg>,file:agency.Artifact) {
+    let .Some(t)=agency.find_task(s.db,file.task) else { return }
+    let task=s.db.tasks[t]
+    let bg=hover(mut v,if file.id==s.side.file { 0x202835 } else { BG },8.0,if file.id==s.side.file { 0x3f536b } else { LINE })
+    v.row("file-${file.id}",ui.Box {h:.Fixed(56.0),max_w:580.0,style:bg,gap:11.0,pad:ui.Insets.xy(12.0,0.0),align:.Center}) { mut v =>
+        icon(mut v,"file","document",LINK)
+        v.col("details",ui.Box {gap:2.0,justify:.Center}) { mut v =>
+            let st=style(mut v,14.0,LINK,ui.FACE_SEMIBOLD)
+            v.text_box("name",agency.compact(file.name,40),.Fill,.Fixed(19.0),st)
+            label(mut v,"meta","Task #${task.id}  ·  ${agency.compact(agency.name_of(s.db,task.agent),11)}  ·  Run #${task.mission}",12.0,MUTE)
+        }
+        label(mut v,"size",agency.file_size(file.body.len()),12.0,DIM)
+        icon(mut v,"next","right",MUTE)
+    }
+    v.on_click(act("inspect-file",file.id))
+    context_target(mut v,"file",file.id)
+    v.describe_click_label("Preview ${file.name}, task #${task.id}, run #${task.mission}")
+}
+
+priv fn delivery_links(s:State,mut v:ui.View<Msg>,p:agency.Post,ids:Vec<u64>) {
+    if ids.is_empty() { return }
+    v.col("deliveries",ui.Box {gap:5.0}) { mut v =>
+        for id in ids {
+            if agency.find_artifact(s.db,id) is .Some(i) {
+                let item=s.db.artifacts[i]
+                if agency.task_room(s.db,item.task)!=p.room { continue }
+                let patch=agency.project_patch(s.db,item)
+                let entry=agency.web_entry(s.db,item)
+                if p.kind=="result" && (patch || !entry.is_empty()) {
+                    // Each patch is cumulative. Earlier attempts remain available on the Board.
+                    let newer=false
+                    if patch {
+                        for other in ids {
+                            if other>id && agency.find_artifact(s.db,other) is .Some(j) && s.db.artifacts[j].name==item.name &&
+                                agency.project_patch(s.db,s.db.artifacts[j]) { newer=true;break }
+                        }
+                    }
+                    if !newer { project_controls(s,mut v,item,entry,patch) }
+                } else { delivery_link(s,mut v,item) }
+            }
+        }
+    }
+}
+
+// Make the follow-up point at the work the user asked about. When there are
+// several plausible targets, each file keeps its own explicit provenance.
+priv fn referenced_task(db:agency.Store,p:agency.Post,ids:Vec<u64>) -> u64 {
+    if p.kind!="result" || p.agent==0 { return 0 }
+    let explicit:u64=0
+    if p.body.contains("#") {
+        for t in db.tasks {
+            if t.id>=p.id || !agency.mentions_task(p.body,t.id) || agency.task_room(db,t.id)!=p.room { continue }
+            if explicit!=0 { return 0 }
+            explicit=t.id
+        }
+    }
+    if explicit!=0 { return explicit }
+    let found:u64=0
+    for id in ids {
+        let .Some(i)=agency.find_artifact(db,id) else { continue }
+        let task=db.artifacts[i].task
+        if found!=0 && found!=task { return 0 }
+        if agency.task_room(db,task)==p.room { found=task }
+    }
+    found
+}
+
+priv fn result_buttons(s:State,mut v:ui.View<Msg>,p:agency.Post,task:u64) {
+    let run=if agency.find_task(s.db,task) is .Some(i) { s.db.tasks[i].mission } else { p.mission }
+    v.row("actions",ui.Box {align:.Center,gap:7.0}) { mut v =>
+        if task!=0 { button(mut v,"task","View task #$task",act("inspect-task",task)) }
+        button(mut v,"report","View run #$run",act("run",run))
+    }
+}
+
+priv fn task_panel(s:State,mut v:ui.View<Msg>,t:agency.Task) {
+    let .Some(i)=agency.find_mission(s.db,t.mission) else { return }
+    let m=s.db.missions[i]
+    v.row("owner",ui.Box {align:.Center,gap:10.0}) { mut v =>
+        avatar(mut v,"avatar",avatar_for(s.db,t.agent),34.0)
+        label(mut v,"person",agency.compact(agency.name_of(s.db,t.agent),18),15.0,TEXT,ui.FACE_SEMIBOLD)
+        badge(mut v,"status",t.status,status_color(t.status))
+        v.space()
+        button(mut v,"run","View run #${t.mission}",act("run",t.mission))
+    }
+    v.scroll("detail-${t.id}",ui.Box {h:.Fill,gap:13.0}) { mut v =>
+        if !t.model.is_empty() || !t.effort.is_empty() {
+            paragraph(mut v,"model","${agency.provider_name(s.db,t.provider)}  ·  ${agent_model_label(t.model,t.effort)}",12.5,MUTE)
+        }
+        for file in s.db.artifacts { if file.task==t.id { delivery_link(s,mut v,file) } }
+        if !t.web_result.is_empty() {
+            paragraph(mut v,"browser","Browser · ${t.web_result}",13.0,if t.web_result.starts_with("Passed") { GREEN } else { AMBER })
+            if !t.visual_result.is_empty() { paragraph(mut v,"visual","Design · ${t.visual_result}",13.0,SUB) }
+        }
+        if !t.result.is_empty() {
+            label(mut v,"title","Result",15.5,TEXT,ui.FACE_SEMIBOLD)
+            compact_reply(mut v,"result",t.result,act("read-task",t.id))
+            let parts=reading_sections(t.result)
+            if parts.len()>1 { section_index(mut v,parts,"task-section",5) }
+            rule(mut v,"result-rule")
+        }
+        label(mut v,"brief","Assignment",15.5,TEXT,ui.FACE_SEMIBOLD)
+        if t.parent==0 { paragraph(mut v,"goal",run_title(s,m),14.0,SUB) }
+        else { readable(mut v,"prompt",t.prompt,14.0,SUB,act("read-prompt",t.id)) }
+        gap(mut v,"end",12.0)
+    }
+}
+
+priv fn file_panel(s:State,mut v:ui.View<Msg>,t:agency.Task,file:agency.Artifact,width:f32) {
+    let state=s.side
+    v.row("from",ui.Box {align:.Center,gap:7.0}) { mut v =>
+        task_button(mut v,"task",t.id)
+        label(mut v,"owner","${agency.compact(agency.name_of(s.db,t.agent),16)}  ·  Run #${t.mission}",12.5,MUTE)
+        v.space()
+        label(mut v,"size",agency.file_size(state.body.len()),12.5,MUTE)
+    }
+    if !state.warning.is_empty() { paragraph(mut v,"warning",state.warning,13.0,AMBER) }
+    if !state.path.is_empty() { paragraph(mut v,"location",state.path,12.5,MUTE) }
+    v.row("controls",ui.Box {align:.Center,gap:7.0}) { mut v =>
+        if !state.path.is_empty() {
+            button(mut v,"copy-path","Copy path",act("side-path"))
+            button(mut v,"reveal","Show in folder",act("side-folder"))
+        } else { button(mut v,"reload","Reload",act("load-delivery")) }
+        v.space()
+        icon_btn(mut v,"copy","copy",act("side-copy"),SUB,"Copy file contents")
+    }
+    if !state.notice.is_empty() { label(mut v,"notice",state.notice,12.5,SUB) }
+    rule(mut v,"before-preview")
+    let lower=agency.lower(file.name)
+    let markup=lower.ends_with(".md") || lower.ends_with(".markdown")
+    let html=lower.ends_with(".html") || lower.ends_with(".htm")
+    v.row("tabs",ui.Box {align:.Center,gap:8.0}) { mut v =>
+        if markup || html {
+            button(mut v,"preview","Preview",act("side-preview"),!state.source)
+            button(mut v,"source","Source",act("side-source"),state.source)
+        } else { label(mut v,"label","Preview",15.0,TEXT,ui.FACE_MEDIUM) }
+        v.space()
+        icon_btn(mut v,"refresh","refresh",act("load-delivery"),MUTE,"Reload file")
+    }
+    v.scroll("preview-${file.id}-${state.source}",ui.Box {h:.Fill,gap:10.0}) { mut v =>
+        let body=agency.cut(state.body,state.limit)
+        if !state.source && html { html_panel(s,mut v,width) }
+        else {
+            if !state.source && markup { formatted_text(mut v,"markup",body,14.0,SUB) }
+            else { paragraph(mut v,"body",review_text(body),13.5,TEXT) }
+            if state.body.len()>body.len() { button(mut v,"more","Show more",act("side-more")) }
+        }
+        gap(mut v,"end",12.0)
+    }
+}
+
+priv fn inspector(s:State,mut v:ui.View<Msg>,width:f32) {
+    let .Some(i)=agency.find_task(s.db,s.side.task) else { return }
+    let t=s.db.tasks[i]
+    let file=agency.find_artifact(s.db,s.side.file)
+    let bg=panel(mut v,RAIL)
+    v.col("inspector",ui.Box {style:bg,w:.Fixed(width),h:.Fill,pad:ui.Insets.xy(18.0,16.0),gap:13.0}) { mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:9.0}) { mut v =>
+            icon(mut v,"type",if file.is_some() { "document" } else { "board" },MUTE)
+            let title=if file is .Some(index) { s.db.artifacts[index].name.clone() } else { "Task #${t.id}" }
+            if s.side.app && file is .Some(f) { title="Preview · ${agency.web_entry(s.db,s.db.artifacts[f])}" }
+            if s.side.changes { title="Changes · Run #${t.mission}" }
+            let st=style(mut v,16.0,TEXT,ui.FACE_SEMIBOLD)
+            v.text_box("name",title,.Fill,.Hug,st)
+            icon_btn(mut v,"expand","expand",act("side-size"),MUTE,if s.side.wide { "Restore panel" } else { "Expand panel" })
+            icon_btn(mut v,"close","close",act("side-close"),MUTE,"Close panel")
+        }
+        rule(mut v,"under-heading")
+        if file is .Some(index) {
+            if s.side.app { app_panel(s,mut v,s.db.artifacts[index],width-36.0) }
+            else if s.side.changes { changes_panel(s,mut v,s.db.artifacts[index]) }
+            else { file_panel(s,mut v,t,s.db.artifacts[index],width-36.0) }
+        }
+        else { task_panel(s,mut v,t) }
+    }
+}
+
+priv fn inspector_overlay(s:State,mut v:ui.View<Msg>,width:f32) {
+    let scrim=v.style(ui.Style {bg:.Some(ui.Color.from_rgb(0,0.56)),overlay:true,blocks_input:true})
+    v.row("slide-over",ui.Box {style:scrim,h:.Fill}) { mut v =>
+        v.describe_dialog()
+        v.key(.Escape,ui.Mods {},act("side-close"))
+        v.rect("outside",ui.Box.fill())
+        v.on_click(act("side-close"))
+        vertical(mut v,"separator")
+        inspector(s,mut v,if s.side.wide { width-72.0 } else { std.num.min<f32>(520.0,width-84.0) })
+    }
+}

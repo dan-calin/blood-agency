@@ -1,0 +1,441 @@
+namespace studio
+
+priv fn starter(mut v: ui.View<Msg>, id: u64, symbol: str, title: str, ink: u32, tight: bool) {
+    let st = hover(mut v, 0x181819, 10.0, LINE)
+    v.row("start-$id",ui.Box { h: .Fixed(if tight { 39.0 } else { 49.0 }), gap: 13.0, pad: ui.Insets.xy(16.0,0.0), align: .Center, style: st }) { mut v =>
+        icon(mut v,"icon",symbol,ink)
+        label(mut v,"description",title,14.0,SUB,ui.FACE_MEDIUM)
+        v.space()
+        icon(mut v,"go","arrow",DIM)
+    }
+    v.on_click(act("starter",id))
+    v.describe_click_label("Draft a message · $title")
+}
+
+priv const WELCOME_HEIGHT: f32 = 725.0
+
+priv fn welcome(s: State, mut v: ui.View<Msg>, height: f32) {
+    let who = agency.name_of(s.db,s.recipient)
+    let solo = s.mode == "direct"
+    let tight = height < WELCOME_HEIGHT
+    v.col("welcome",ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0,0.0) }) { mut v =>
+        if solo { avatar(mut v,"face",avatar_for(s.db,s.recipient),64.0) }
+        else { welcome_drop(mut v,if s.db.settings.welcome_motion { s.pulse_ns } else { 0 },tight) }
+        gap(mut v,"after-mark",if tight { 10.0 } else { 17.0 })
+        let title = if solo { "Chat with ${agency.compact(who,18)}" } else { "What are we working on?" }
+        centered(mut v,"title",title,if tight { 24.0 } else { 29.0 },TEXT,ui.FACE_SEMIBOLD)
+        gap(mut v,"after-title",7.0)
+        let intro = if solo { "Only $who will reply in direct mode." }
+            else { "Give $who a brief and your team will take it from there." }
+        centered(mut v,"intro",intro,14.5,MUTE)
+        if !solo && s.draft.is_empty() && !agency.voice_busy(s.voice) {
+            gap(mut v,"after-intro",if tight { 16.0 } else { 29.0 })
+            v.col("starts",ui.Box { gap: 8.0, max_w: 410.0 }) { mut v =>
+                let items=project_starters(s)
+                for i in 0..items.len() {
+                    starter(mut v,i+1,items[i].symbol,items[i].title,tone(if i==0 { 2 } else if i==1 { 1 } else { 4 }),tight)
+                }
+            }
+        }
+    }
+}
+
+priv fn mode_name(mode: str) -> str {
+    if mode == "persistent" { "Persistent" } else if mode == "team" { "Team" } else { "Direct" }
+}
+
+priv fn toolbar(s: State, mut v: ui.View<Msg>) {
+    let solo = is_direct(s)
+    let persistent = s.mode=="persistent"
+    let active=agency.live_run(s.db,s.room)
+    let waiting=active!=0 || agency.queued_count(s.db,s.room)>0
+    let steer=active!=0 && may_steer(s,active)
+    let small=v.width()<1200.0
+    v.row("toolbar",ui.Box { h: .Fixed(38.0), align: .Center, gap: 7.0 }) { mut v =>
+        let st = hover(mut v)
+        icon_btn(mut v,"attach","attach",act("form-attachments"),SUB,"Attach files or images")
+        let name = agency.compact(agency.name_of(s.db,s.recipient),if small { 8 } else { 12 })
+        v.row("recipient",ui.Box { w: .Hug, h: .Fixed(33.0), style: st, align: .Center, gap: 7.0, pad: ui.Insets.xy(5.0,0.0) }) { mut v =>
+            avatar(mut v,"photo",avatar_for(s.db,s.recipient),22.0)
+            label(mut v,"name",name,13.0,TEXT,ui.FACE_MEDIUM)
+            if !solo { icon(mut v,"chevron","down") }
+        }
+        if !solo { v.on_click(act("form-recipient")) } else { v.on_click(act("form-agent",s.recipient)) }
+        let divider = panel(mut v,0x424247)
+        v.rect("div",ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: divider })
+        v.row("mode",ui.Box { w: .Hug, h: .Fixed(33.0), style: st, pad: ui.Insets.xy(6.0,0.0), gap: 7.0, align: .Center }) { mut v =>
+            icon(mut v,"mode",if persistent { "clock" } else if s.mode=="team" { "team" } else { "chat" },if persistent { ROSE } else { MUTE })
+            label(mut v,"name",mode_name(s.mode),13.0,if persistent { ROSE } else { SUB },ui.FACE_MEDIUM)
+            if !solo { icon(mut v,"chevron","down") }
+        }
+        if !solo { v.on_click(act("form-mode")) }
+        v.space()
+        icon_btn(mut v,"expand","expand",act("form-draft"),MUTE,"Edit message")
+        icon_btn(mut v,"dictate","mic",act("dictate"),SUB,"Dictate with local Whisper")
+        if steer { button(mut v,"steer","Steer",act("steer",active)) }
+        if waiting { button(mut v,"send","Queue",act("send"),true);return }
+        glyph_button(mut v,"send","send",0xffffff,"Send message",act("send"))
+    }
+}
+
+priv fn draft_link(mut v:ui.View<Msg>,key:str,symbol:str,title:str,ink:u32,move action:Msg,hint:str) {
+    let st=hover(mut v)
+    v.row(key,ui.Box {w:.Hug,h:.Fixed(26.0),gap:6.0,align:.Center,style:st,pad:ui.Insets.xy(6.0,0.0)}) { mut v =>
+        icon(mut v,"icon",symbol,ink)
+        label(mut v,"label",title,12.5,ink,ui.FACE_MEDIUM)
+    }
+    v.on_click(move action)
+    v.describe_click_label(hint)
+}
+
+priv fn draft_details(s:State,mut v:ui.View<Msg>) {
+    let c=s.db.settings
+    let limits=agency.mode_limits(c,s.mode)
+    let uncapped=s.mode=="persistent" && c.calls==0
+    let tight=v.width()<1200.0 || s.side.task!=0
+    v.row("details",ui.Box {max_w:848.0,align:.Center,justify:.Center,gap:if tight { 5.0 } else { 13.0 }}) { mut v =>
+        if agency.find_agent(s.db,s.recipient) is .Some(i) && agency.find_provider(s.db,s.db.agents[i].provider) is .Some(j) {
+            let status=connection_state(s,j)
+            let name=agency.compact(s.db.providers[j].name,if tight { 9 } else { 14 })
+            let title="$name · $status"
+            draft_link(mut v,"connection","providers",title,test_color(status),act("providers"),"${agency.name_of(s.db,s.recipient)} uses $title. Open providers")
+        }
+        draft_link(mut v,"budget","shield",limits,if uncapped { AMBER } else { MUTE },act("form-limits"),"${mode_name(s.mode)} · $limits. Edit limits for all projects")
+        let separate=!s.picks.is_empty() || agency.long_message(s.draft)
+        if !separate { sharing_link(s,mut v,false) }
+        if s.mode!="direct" && (!tight || s.side.task==0 && (separate || v.width()>=930.0)) {
+            if !c.delegation && s.side.task==0 {
+                draft_link(mut v,"team","team","Delegation off",AMBER,act("settings"),"Manage lead permissions")
+            } else if s.side.task==0 || v.width()>=1500.0 {
+                let has_repo=!s.db.projects[current_project(s)].repository.is_empty()
+                let text=if has_repo { "Git copy" } else { "Connect Git" }
+                draft_link(mut v,"repo","group",text,MUTE,act("form-repo"),"Configure an isolated Git copy")
+            }
+        }
+    }
+}
+
+priv fn composer(s: State, mut v: ui.View<Msg>, height: f32) {
+    let tight = height < 725.0
+    let name = agency.name_of(s.db,s.recipient)
+    let intro = if s.mode=="persistent" { "Give $name a goal for the night…" } else { "Message $name…" }
+    v.col("dock",ui.Box { pad: ui.Insets.xy(if tight { 18.0 } else { 28.0 },if tight { 12.0 } else { 20.0 }), gap: 10.0, align: .Center }) { mut v =>
+        let waiting=agency.queued_count(s.db,s.room)
+        if waiting>0 { queue_bar(s,mut v,waiting) }
+        let recording=agency.voice_busy(s.voice)
+        let files=!s.picks.is_empty() || agency.long_message(s.draft)
+        // Grow upward with the attachment cards. The input, recipient picker
+        // and Send must stay in place when an attachment is added or removed.
+        if files && !recording { sharing_link(s,mut v,true) }
+        let box = panel(mut v,if s.drop_hover { PINK_BG } else { CARD },15.0,if s.drop_hover { ROSE } else if recording || s.mode=="persistent" { 0xb45b6f } else { INPUT_EDGE })
+        v.col("composer",ui.Box { max_w: 848.0, style: box, gap: if tight { 6.0 } else { 14.0 }, pad: ui.Insets.xy(14.0,11.0) }) { mut v =>
+            if recording { voice_composer(s,mut v);return }
+            composer_files(s,mut v)
+            compose_field(mut v,s.entry,"message",if s.picks.is_empty() { intro } else { "Add a message…" },s.draft)
+            v.on_key(.Enter,ui.Mods {},act("send"))
+            toolbar(s,mut v)
+        }
+        let active=agency.live_run(s.db,s.room)
+        if s.drop_hover {
+            centered(mut v,"caption","Drop files to attach to this draft",12.5,ROSE,ui.FACE_MEDIUM)
+            return
+        }
+        if recording {
+            let caption=if voice_listening(s) { if active==0 { "Enter to send  ·  Esc to cancel  ·  Audio stays on this device" } else { "Enter to queue  ·  Esc to cancel  ·  Audio stays on this device" } } else { "Esc to cancel  ·  Audio stays on this device" }
+            centered(mut v,"caption",caption,12.0,MUTE)
+            return
+        }
+        if active!=0 {
+            let caption=if may_steer(s,active) { "Enter queues  ·  Steer may restart this call." }
+                else { "Enter queues a message after this run." }
+            // Keep the editing line in place as Send changes to Queue.
+            v.row("queue-info",ui.Box {max_w:848.0,align:.Center,justify:.Center,h:.Fixed(26.0),gap:12.0}) { mut v =>
+                label(mut v,"caption",caption,12.5,MUTE)
+                if !files { sharing_link(s,mut v,false) }
+            }
+        } else { draft_details(s,mut v) }
+    }
+}
+
+priv fn relative_time(now: u64, at: u64) -> str {
+    if at >= now || now - at < 60000 { return "Just now" }
+    let minutes = (now - at)/60000
+    if minutes < 60 { return "${minutes}m ago" }
+    if minutes < 1440 { return "${minutes/60}h ago" }
+    "${minutes/1440}d ago"
+}
+
+priv fn post_decision(db:agency.Store,p:agency.Post) -> Option<u64> {
+    if p.kind!="decision" { return .None }
+    let text=agency.cut(p.body,3500)
+    let found:Option<u64>=.None
+    for i in 0..db.inbox.len() {
+        let q=db.inbox[i]
+        if q.at!=p.at || q.question!=text || (p.task!=0 && q.task!=p.task) { continue }
+        let .Some(t)=agency.find_task(db,q.task) else {continue}
+        if db.tasks[t].mission!=p.mission || db.tasks[t].agent!=p.agent || agency.task_room(db,q.task)!=p.room {continue}
+        // Earlier builds emitted the decision immediately before its chat post
+        // without recording the task on the post.
+        if p.id>0 && q.id==p.id-1 {return .Some(i)}
+        found=.Some(i)
+    }
+    found
+}
+
+priv fn post_label(db:agency.Store,p:agency.Post,decision:Option<u64>) -> str {
+    match p.kind {
+        "question" => "Question"
+        "reply" => "Reply"
+        "handoff" => "Handoff"
+        "visual" => "Visual review"
+        "assignment" => "Assigned"
+        "plan" => "Plan"
+        "decision" => if decision is .Some(i) {
+            if !db.inbox[i].resolved { "Input needed" }
+            else if db.inbox[i].answer=="Run cancelled" { "Closed" } else { "Answered" }
+        } else { "Decision" }
+        "browser" => "Browser"
+        "repository" => "Git"
+        "result" => "Result"
+        "answer" => "Decision"
+        "steer" => "Steer"
+        _ => ""
+    }
+}
+
+priv fn post_row(s: State, mut v: ui.View<Msg>, p: agency.Post) {
+    if p.kind == "system" {
+        v.row("post-${p.id}",ui.Box { gap: 8.0, pad: ui.Insets.xy(8.0,3.0), align: .Center }) { mut v =>
+            icon(mut v,"clock","clock",DIM)
+            paragraph(mut v,"message",p.body,13.0,MUTE)
+        }
+        return
+    }
+    let ids=agency.delivery_ids(s.db,p)
+    let cited=referenced_task(s.db,p,ids)
+    let decision=post_decision(s.db,p)
+    v.row("post-${p.id}",ui.Box { gap: 13.0 }) { mut v =>
+        if p.agent == 0 {
+            let st = panel(mut v,SOFT,10.0)
+            v.row("user",ui.Box { w: .Fixed(35.0), h: .Fixed(35.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                label(mut v,"you","Y",16.0,SUB,ui.FACE_SEMIBOLD)
+            }
+        } else { avatar(mut v,"photo",avatar_for(s.db,p.agent),35.0) }
+        v.col("entry",ui.Box { gap: 5.0 }) { mut v =>
+            v.row("header",ui.Box.row(8.0)) { mut v =>
+                label(mut v,"person",agency.compact(agency.name_of(s.db,p.agent),12),14.5,TEXT,ui.FACE_SEMIBOLD)
+                if p.target > 0 && p.agent > 0 {
+                    icon(mut v,"to","arrow",DIM)
+                    label(mut v,"target",agency.compact(agency.name_of(s.db,p.target),12),13.5,SUB)
+                }
+                let kind = post_label(s.db,p,decision)
+                if !kind.is_empty() {
+                    let flag = kind=="Input needed"
+                    badge(mut v,"tag",kind,if flag { ROSE } else if p.kind=="result" { GREEN } else { SUB },if flag { PINK_BG } else { SOFT })
+                }
+                label(mut v,"time",relative_time(s.now,p.at),11.5,DIM)
+                let task=agency.task_for_post(s.db,p)
+                if task!=0 && p.kind!="result" { task_button(mut v,"task",task) }
+                if agency.find_task(s.db,cited) is .Some(i) && s.db.tasks[i].mission!=p.mission {
+                    label(mut v,"origin","Run #${p.mission}",12.0,MUTE)
+                    v.on_click(act("run",p.mission))
+                    v.describe_click_label("Open the follow-up run #${p.mission}")
+                }
+                v.space()
+                let copy_name=if p.agent==0 { "Copy your message" } else { "Copy message from ${agency.name_of(s.db,p.agent)}" }
+                icon_btn(mut v,"copy","copy",act("copy",p.id),DIM,copy_name)
+            }
+            if has_caption(p) {
+                if p.agent==0 { readable(mut v,"text",p.body,14.5,0xe0dfe3,act("read-post",p.id)) }
+                else {
+                    let links=chat_links(s,ids,if cited!=0 { cited } else { agency.task_for_post(s.db,p) },v.width())
+                    chat_markdown(mut v,p,links)
+                }
+            } else if s.run_titles.lookup(p.mission) is .Some(title) && p.kind=="message" {
+                paragraph(mut v,"text",title,14.5,TEXT)
+            }
+            posted_files(s,mut v,p)
+            delivery_links(s,mut v,p,ids)
+            if decision is .Some(i) && !s.db.inbox[i].resolved {
+                let q=s.db.inbox[i]
+                button(mut v,"answer-${q.id}",if q.kind=="limit" { "Review limits" } else { "Reply" },act("form-decision",q.id),true)
+            }
+            if p.kind=="result" { result_buttons(s,mut v,p,cited) }
+        }
+    }
+    context_target(mut v,"post",p.id)
+}
+
+priv fn run_update(s:State,m:agency.Mission) -> str {
+    let stamp=m.started
+    for k in 0..s.db.posts.len() {
+        let p=s.db.posts[s.db.posts.len()-1-k]
+        if p.mission==m.id { stamp=p.at;break }
+    }
+    let done:u64=0
+    let total:u64=0
+    for task in s.db.tasks {
+        if task.mission!=m.id { continue }
+        total+=1
+        if task.status=="done" { done+=1 }
+    }
+    let age=relative_time(s.now,stamp)
+    let update=if age=="Just now" { "Updated just now" } else { "Updated $age" }
+    if total>1 { "$done/$total tasks  ·  $update" } else { update.clone() }
+}
+
+priv fn activity(s: State, mut v: ui.View<Msg>, m: agency.Mission) {
+    let paused = m.status=="paused"
+    let waiting = m.status=="waiting"
+    let st = panel(mut v,if waiting { PINK_BG } else { RAIL },9.0,LINE)
+    v.row("status",ui.Box { h: .Fixed(44.0), pad: ui.Insets.xy(12.0,0.0), gap: 10.0, align: .Center, style: st }) { mut v =>
+        icon(mut v,"status",if paused { "pause" } else if waiting { "inbox" } else { "clock" },if paused { MUTE } else { ROSE })
+        let text = if paused { "Paused" } else if waiting { "Input needed" } else { "Working" }
+        if !paused && !waiting {
+            for t in s.db.tasks {
+                if t.mission==m.id && t.web_result.starts_with("Checking") { text="Testing in browser";break }
+            }
+        }
+        label(mut v,"title",text,13.0,TEXT,ui.FACE_SEMIBOLD)
+        label(mut v,"calls",agency.call_usage(m),12.5,MUTE)
+        if chat_links(s,[],0,v.width()).width>=620.0 {
+            label(mut v,"update",run_update(s,m),12.5,MUTE)
+        }
+        v.space()
+        if waiting { button(mut v,"inbox","Review",act("reply-run",m.id)) }
+        else if paused { button(mut v,"resume","Resume",act("resume",m.id)) }
+        else { icon_btn(mut v,"pause","pause",act("pause",m.id),MUTE,"Pause run") }
+        icon_btn(mut v,"stop","stop",act("form-stop",m.id),MUTE,"Stop run")
+        icon_btn(mut v,"view","arrow",act("run",m.id),MUTE,"View run #${m.id}")
+    }
+}
+
+// A completed burst of coordination occupies one timeline entry. Never fold
+// a user message, a decision, a warning, or an update without a later result.
+priv struct ChatBlock {
+    first:u64
+    last:u64
+}
+
+priv fn internal_update(p:agency.Post) -> bool {
+    p.agent!=0 && (p.kind=="handoff" || p.kind=="assignment" || p.kind=="plan" ||
+        p.kind=="question" || p.kind=="reply" || p.kind=="repository" || p.kind=="browser")
+}
+
+priv fn chat_blocks(db:agency.Store,room:u64,limit:u64) -> Vec<ChatBlock> {
+    let done:Set<u64>=[]
+    let items:Vec<ChatBlock>=[]
+    let end=db.posts.len()
+    while end>0 && items.len()<=limit {
+        end-=1
+        let p=db.posts[end]
+        if p.room!=room { continue }
+        if p.kind=="result" && p.mission!=0 { let _=done.insert(p.mission) }
+        let last=end
+        if done.contains(p.mission) && internal_update(p) {
+            let index=end
+            let count=1u64
+            while index>0 {
+                index-=1
+                let earlier=db.posts[index]
+                if earlier.room!=room { continue }
+                if earlier.mission!=p.mission || !internal_update(earlier) { break }
+                count+=1
+                if count>=3 { end=index }
+            }
+        }
+        items.push(ChatBlock {first:end,last})
+    }
+    move items
+}
+
+priv fn chat_block(s:State,mut v:ui.View<Msg>,part:ChatBlock) {
+    let first=s.db.posts[part.first]
+    if part.last==part.first { post_row(s,mut v,first);return }
+    let key=first.id
+    let expanded=s.open_updates.contains(key)
+    let count=0u64
+    for i in part.first..(part.last+1) { if s.db.posts[i].room==s.room { count+=1 } }
+    let st=hover(mut v)
+    v.row("updates-$key",ui.Box {w:.Hug,h:.Fixed(32.0),align:.Center,gap:8.0,pad:ui.Insets.xy(7.0,0.0),style:st}) { mut v =>
+        icon(mut v,"flow","team",MUTE)
+        label(mut v,"title",if expanded { "Hide $count team updates" } else { "Show $count team updates" },13.5,SUB,ui.FACE_MEDIUM)
+        label(mut v,"run","Run #${first.mission}",12.0,MUTE)
+        icon(mut v,"arrow",if expanded { "down" } else { "right" },MUTE)
+    }
+    v.on_click(act("toggle-updates",key))
+    v.describe_click_label(if expanded { "Collapse team updates" } else { "Expand team updates" })
+    if !expanded { return }
+    let shown=s.older_updates.lookup(key) ?? 10
+    if count>shown { button(mut v,"earlier-$key","Show earlier updates",act("older-updates",key)) }
+    for i in part.first..(part.last+1) {
+        if s.db.posts[i].room!=s.room { continue }
+        if count<=shown { post_row(s,mut v,s.db.posts[i]) }
+        count-=1
+    }
+}
+
+priv fn chat(s: State, mut v: ui.View<Msg>, height: f32) {
+    let blocks=chat_blocks(s.db,s.room,s.limit)
+    let count=blocks.len()
+    v.col("chat",ui.Box { h: .Fill }) { mut v =>
+        if count==0 { welcome(s,mut v,height) }
+        else {
+            v.scroll("history-${s.room}",ui.Box { h: .Fill, pad: ui.Insets.xy(27.0,22.0), gap: 23.0 }) { mut v =>
+                if count>s.limit { button(mut v,"more","Load earlier messages",act("expand")) }
+                let visible=std.num.min<u64>(count,s.limit)
+                for j in 0..visible {
+                    chat_block(s,mut v,blocks[visible-1-j])
+                }
+            }
+            for j in 0..s.db.missions.len() {
+                let m = s.db.missions[s.db.missions.len()-1-j]
+                if m.room==s.room && !agency.terminal(m.status) {
+                    v.col("progress",ui.Box { pad: ui.Insets.xy(27.0,0.0) }) { mut v => activity(s,mut v,m) }
+                    break
+                }
+            }
+        }
+        composer(s,mut v,height)
+    }
+}
+
+// Opening the inspector wraps the last message onto more lines. Keep the
+// bottom in view only if the reader was already there before the resize.
+priv fn sync_transcript(mut scene:ui.Scene<Msg>,mut s:State) -> bool {
+    if s.page!="chat" { s.seen_room=0;return false }
+    if s.intro_ns<INTRO_NS || !s.form.page.is_empty() { return false }
+    let root=ui.key("root")
+    if scene.rect_of(root.child("intro")).is_some() { return false }
+    if s.side.task!=0 && scene.rect_of(root) is .Some(bounds) && narrow_inspector(s,bounds.w) { return false }
+    let fresh=track_room(mut s)
+    let id=root.child("agency").child("main").child("work").child("chat").child("history-${s.room}")
+    let .Some(rect)=scene.rect_of(id) else { s.transcript_width=0.0;return false }
+    let reflow=s.transcript_width!=rect.w && s.transcript_width>0.0 && s.transcript_pinned
+    s.transcript_width=rect.w
+    if (fresh || reflow) && follow_chat(mut scene,mut s) {
+        s.transcript_pinned=true
+        return true
+    }
+    let range=scene.scroll_range(rect.x+rect.w*0.5,rect.y+rect.h*0.5)
+    s.transcript_pinned=match range {
+        .Some(r) => r.most-scene.scroll_of(id)<=8.0
+        .None => true
+    }
+    false
+}
+
+// Scroll the transcript only, after its new contents have been laid out.
+priv fn follow_chat(mut scene: ui.Scene<Msg>, mut s: State) -> bool {
+    if s.page!="chat" || !s.form.page.is_empty() { return false }
+    let area = ui.key("root").child("agency").child("main").child("work").child("chat")
+    let id = area.child("history-${s.room}")
+    let .Some(rect) = scene.rect_of(id) else { return false }
+    let x = rect.x + rect.w*0.5
+    let y = rect.y + rect.h*0.5
+    let .Some(range) = scene.scroll_range(x,y) else { return false }
+    let remaining = range.most - scene.scroll_of(id)
+    if remaining<0.5 { return false }
+    scene.input_with(mut s,ui.Input.Wheel { x,y,dy: remaining },render,drive_update)
+    true
+}

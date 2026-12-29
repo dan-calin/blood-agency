@@ -1,0 +1,220 @@
+namespace agency
+
+// Immutable, local snapshots. No source paths or base64 in checkpoints.
+pub const MAX_TEXT:u64=20*1024*1024
+pub const MAX_BATCH:u64=1024*1024*1024
+pub const MAX_FILE:u64=MAX_BATCH
+
+@derive(std.Json)
+pub struct Attachment {
+    pub name:str=""
+    pub mime:str=""
+    pub size:u64=0
+    pub source_size:u64=0
+    pub digest:str=""
+    pub owner_text:bool=false
+}
+
+pub struct Picked {
+    pub file:Attachment=Attachment {}
+    pub data:Vec<u8>=[]
+    pub source:str=""
+    pub error:str=""
+}
+
+pub fn long_message(text:str) -> bool {
+    if text.len()>=2000 { return true }
+    let lines:u64=1
+    for i in 0..text.len() {
+        if text.byte(i)=='\n' { lines+=1; if lines>16 { return true } }
+    }
+    false
+}
+
+pub fn file_size(n:u64) -> str {
+    if n<1024 { return "$n B" }
+    if n<1048576 { return "${(n+1023)/1024} KB" }
+    if n>=MAX_BATCH { return "${n/MAX_BATCH}.${(n%MAX_BATCH)*10/MAX_BATCH} GB" }
+    "${n/1048576}.${(n*10/1048576)%10} MB"
+}
+
+priv fn image_type(data:[u8]) -> str {
+    if data.len<12 { return "" }
+    if data[0]==137 && data[1]==80 && data[2]==78 && data[3]==71 && data[4]==13 && data[5]==10 && data[6]==26 && data[7]==10 { return "image/png" }
+    if data[0]==255 && data[1]==216 && data[2]==255 { return "image/jpeg" }
+    if data[0]==82 && data[1]==73 && data[2]==70 && data[3]==70 && data[8]==87 && data[9]==69 && data[10]==66 && data[11]==80 { return "image/webp" }
+    ""
+}
+
+priv fn valid_file(f:Attachment) -> bool {
+    if f.size==0 || f.size>MAX_FILE || f.digest.len()!=64 || f.name.is_empty() || f.name.len()>200 { return false }
+    for i in 0..f.digest.len() {
+        let c=f.digest.byte(i)
+        if !(c>='0' && c<='9' || c>='a' && c<='f') { return false }
+    }
+    if f.name.contains("/") || f.name.contains("\\") || f.name.contains("\u{0}") || f.name.contains("\n") || f.name.contains("\r") { return false }
+    if f.mime=="text/plain" { return f.size<=MAX_TEXT && f.source_size<=MAX_DOCUMENT && (!f.owner_text || f.source_size==0) }
+    f.source_size==0 && !f.owner_text && (f.mime=="image/png" || f.mime=="image/jpeg" || f.mime=="image/webp" ||
+        f.mime=="application/zip" || f.mime=="application/octet-stream")
+}
+
+pub fn source_bytes(f:Attachment) -> u64 {
+    if f.source_size!=0 { f.source_size } else { f.size }
+}
+
+pub fn valid_attachments(files:Vec<Attachment>) -> bool {
+    let total:u64=0
+    for f in files {
+        if !valid_file(f) || source_bytes(f)>MAX_BATCH-total { return false }
+        total+=source_bytes(f)
+    }
+    true
+}
+
+priv fn text_filename(name:str) -> bool {
+    let s=lower(name)
+    for ext in [".txt",".log",".md",".mdx",".csv",".tsv",".json",".jsonl",".xml",".yaml",".yml",".ini",".toml",".cfg",".html",".css",".sql",".js",".mjs",".jsx",".ts",".tsx",".py",".rs",".lua",".blood",".java",".cs",".cpp",".c",".h",".sh",".ps1",".svg",".vue",".go",".php",".rtf",".srt"] {
+        if s.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn binary_kind(name:str,data:[u8]) -> str {
+    if lower(name).ends_with(".zip") || (data.len>=4 && data[0]=='P' && data[1]=='K' && data[2]==3 && data[3]==4) { return "application/zip" }
+    "application/octet-stream"
+}
+
+priv fn detect_kind(name:str,data:[u8],size:u64,owner_text:bool) -> str {
+    let image=image_type(data)
+    if !image.is_empty() && !owner_text { return image }
+    let text=owner_text || text_filename(name)
+    if !text && (lower(name).ends_with(".zip") || lower(name).ends_with(".bin")) { return binary_kind(name,data) }
+    if text && size>MAX_TEXT { return "Text files can be up to 20 MB each." }
+    // The prefix of a streamed file can end in the middle of a scalar.
+    let valid=false
+    for skip in 0..if size>data.len { 4u64 } else { 1u64 } {
+        if skip>=data.len { break }
+        if (try std.text.from_utf8_slice(data[0..data.len-skip])) is .Ok(raw) && !raw.contains("\u{0}") { valid=true;break }
+    }
+    if valid { return if size<=MAX_TEXT { "text/plain" } else { "Text files can be up to 20 MB each." } }
+    if text { return "This text file is not valid UTF-8. Save it as UTF-8 and try again." }
+    binary_kind(name,data)
+}
+
+pub fn picked(name:str, move data:Vec<u8>, owner_text:bool=false) -> Picked {
+    if data.is_empty() { return Picked {error:"This file is empty."} }
+    if data.len()>MAX_FILE { return Picked {error:"This file exceeds the 1 GB message limit."} }
+    let mime=detect_kind(name,data,data.len(),owner_text)
+    if !mime.contains("/") { return Picked {error:move mime} }
+    let file=Attachment {name:cut(name,200),mime:move mime,size:data.len(),digest:std.enc.hex_32(std.crypto.sha256(data)),owner_text}
+    if !valid_file(file) { return Picked {error:"Choose a file with a simple name."} }
+    Picked {file:move file,data:move data}
+}
+
+pub fn pick_file(path:str,remaining:u64=MAX_BATCH) -> Picked needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let name=std.path.file_name_in(std.path.host_flavor(),path) ?? ""
+    let kind=document_type(name)
+    let unreadable="Cannot read this file. Check the path and access permissions."
+    let .Some(size)=regular_size(path) else { return Picked {error:unreadable} }
+    if size==0 { return Picked {error:"This file is empty."} }
+    if !kind.is_empty() && size>MAX_DOCUMENT { return Picked {error:"PDF and DOCX files can be up to 500 MB each."} }
+    if text_filename(name) && size>MAX_TEXT { return Picked {error:"Text files can be up to 20 MB each."} }
+    if size>remaining || size>MAX_FILE { return Picked {error:"Attachments exceed 1 GB. Send this file in a separate message or choose a smaller file."} }
+    if kind.is_empty() && size>MAX_TEXT {
+        let prefix=std.bytes.Bytes.new()
+        let digest=stream_hash(path,size,mut prefix,0,65536)
+        if digest.is_empty() { return Picked {error:unreadable} }
+        let mime=detect_kind(name,prefix.view_of(),size,false)
+        if !mime.contains("/") { return Picked {error:move mime} }
+        let file=Attachment {name:cut(name,200),mime:move mime,size,digest:move digest}
+        if !valid_file(file) { return Picked {error:"Choose a file with a simple name."} }
+        return Picked {file:move file,source:path.clone()}
+    }
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded(path,size) else { return Picked {error:unreadable} }
+    if bytes.len()!=size { return Picked {error:"This file changed. Choose it again."} }
+    if !kind.is_empty() {
+        let result=extract_document(name,kind,bytes.view_of())
+        result.file.source_size=size
+        return move result
+    }
+    picked(name,std.bytes.Bytes.into_vec(move bytes))
+}
+
+pub fn bytes_left(list:Vec<Picked>) -> u64 {
+    let left=MAX_BATCH
+    for p in list {
+        let size=source_bytes(p.file)
+        if size>=left { return 0 }
+        left-=size
+    }
+    left
+}
+
+pub fn add_pick(mut list:Vec<Picked>, move item:Picked) -> str {
+    if !item.error.is_empty() { return item.error.clone() }
+    for current in list {
+        if current.file.digest==item.file.digest && current.file.name==item.file.name { return "That file is already attached." }
+    }
+    if !valid_file(item.file) { return "Check the file name, format and size." }
+    if source_bytes(item.file)>bytes_left(list) { return "Attachments can total up to 1 GB per message." }
+    list.push(move item)
+    ""
+}
+
+pub fn attachment_path(home:str, f:Attachment) -> str {
+    if !valid_file(f) { return "" }
+    let ext=match f.mime { "image/png"=>"png", "image/jpeg"=>"jpg", "image/webp"=>"webp", "application/zip"=>"zip", "application/octet-stream"=>"bin", _=>"txt" }
+    std.path.join(std.path.join(home,"attachments"),"${f.digest}.$ext")
+}
+
+pub fn attachment_data(home:str, f:Attachment) -> Vec<u8> needs {std.sys.Fs} {
+    let path=attachment_path(home,f)
+    if path.is_empty() { return [] }
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded(path,f.size) else { return [] }
+    if bytes.len()!=f.size || std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=f.digest { return [] }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn submit_files(mut db:Store, home:str, room:u64, agent:u64, mode:str, body:str, picks:Vec<Picked>, redirect:u64, at:u64) -> Outcome
+    needs {std.sys.Fs} {
+    let files:Vec<Attachment>=[]
+    for item in picks {
+        if !item.error.is_empty() { return problem(item.error) }
+        files.push(item.file.clone())
+    }
+    let text=body.trim()
+    let full=long_message(body)
+    if full {
+        let message=picked("Message.txt",std.bytes.of_str(body),true)
+        if !message.error.is_empty() { return problem(message.error) }
+        files.push(message.file.clone())
+        text="See my message in Message.txt."
+    }
+    if text.is_empty() && !files.is_empty() { text="Review the attached files." }
+    if files.is_empty() && text.is_empty() { return problem("Write a message or attach a file.") }
+    if !valid_attachments(files) { return problem("Attachments can total up to 1 GB per message, including long messages.") }
+    if redirect!=0 {
+        let .Some(i)=find_mission(db,redirect) else { return problem("The run is no longer available.") }
+        if db.missions[i].room!=room || db.missions[i].agent!=agent || db.missions[i].mode!=mode || db.missions[i].status!="active" {
+            return problem("The active run changed. Review the recipient before sending.")
+        }
+    }
+    // Reject an overfull queue or an oversized update before persisting any bytes.
+    let allowed=if redirect!=0 { can_steer(db,redirect,text,files) } else { can_send(db,room,agent,mode,text,files) }
+    if allowed.id==0 { return allowed }
+    if !files.is_empty() {
+        if (try std.sys.Fs.make_dir_all(std.path.join(home,"attachments"))).is_err() { return problem("Could not create the local attachments folder.") }
+        for i in 0..files.len() {
+            let path=attachment_path(home,files[i])
+            if i==picks.len() && full {
+                if (try std.sys.Fs.write_atomic(path,body)).is_err() { return problem("Could not save Message.txt.") }
+            } else if !picks[i].source.is_empty() {
+                if !snapshot_large(picks[i],path) { return problem("Could not save this file. Check disk space and reattach it if the source changed.") }
+            } else {
+                if (try std.sys.Fs.write_atomic(path,picks[i].data)).is_err() { return problem("Could not save the attachment.") }
+            }
+        }
+    }
+    if redirect!=0 { return steer(mut db,redirect,text,at,files) }
+    send_message(mut db,room,agent,mode,text,at,files)
+}

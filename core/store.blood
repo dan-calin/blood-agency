@@ -1,0 +1,324 @@
+namespace agency
+
+pub struct Loaded {
+    pub db: Store = Store {}
+    pub error: str = ""
+    pub fresh: bool = false
+    pub upgraded: bool = false
+}
+
+pub fn data_home() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("BLOOD_AGENCY_HOME") ?? ""
+    if !explicit.is_empty() { return move explicit }
+    if std.os.target() is .Windows {
+        let home = std.sys.Env.var("LOCALAPPDATA") ?? "."
+        return std.path.join(home, "Blood Agency")
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    std.path.join(base, "blood-agency")
+}
+
+pub fn store_path(home: str) -> str { std.path.join(home, "agency.json") }
+
+pub fn valid_store(db: Store) -> bool {
+    if !db.settings.voice_language.is_empty() && !voice_language_valid(db.settings.voice_language) { return false }
+    if db.version != 2 || db.next_id < 100 || db.next_id > 1000000000000 || db.providers.is_empty() { return false }
+    if db.settings.parallel == 0 || db.settings.parallel > 8 || db.settings.minutes > 1440 ||
+        db.settings.calls > 250 || db.settings.retries > 3 || db.settings.idle_minutes<1 || db.settings.idle_minutes>1440 ||
+        find_provider(db,db.settings.default_provider).is_none() { return false }
+    if db.projects.is_empty() || db.rooms.is_empty() || db.groups.is_empty() { return false }
+    let seen: Set<u64> = []
+    let groups:Set<u64>=[]
+    for g in db.groups { if !seen.insert(g.id) || !groups.insert(g.id) { return false } }
+    for p in db.projects {
+        if !seen.insert(p.id) || !groups.contains(p.group) { return false }
+        let .Some(a) = find_agent(db, p.lead) else { return false }
+        if db.agents[a].project != p.id || room_for(db, p.id) == 0 || !db.agents[a].active { return false }
+        if !p.repository.is_empty() && (!belongs(db,p.developer,p.id) || !check_profile(p.checks)) { return false }
+    }
+    for d in db.departments { if !seen.insert(d.id) || find_project(db, d.project).is_none() { return false } }
+    for a in db.agents {
+        if !seen.insert(a.id) || find_project(db, a.project).is_none() || find_provider(db, a.provider).is_none() { return false }
+        let .Some(provider)=find_provider(db,a.provider) else { return false }
+        if !model_issue(db.providers[provider].kind,a.model,a.effort).is_empty() { return false }
+        if a.dept > 0 && !dept_belongs(db, a.dept, a.project) { return false }
+        for s in a.skills { if !has_skill(db,s) { return false } }
+    }
+    for r in db.rooms {
+        if !seen.insert(r.id) || find_project(db, r.project).is_none() { return false }
+        if r.direct > 0 && !belongs(db, r.direct, r.project) { return false }
+    }
+    for s in db.skills { if !seen.insert(s.id) { return false } }
+    for p in db.providers {
+        if !seen.insert(p.id) || p.name.trim().is_empty() { return false }
+        if p.kind=="local" || p.kind=="custom" {
+            if !p.key_env.is_empty() && !valid_env(p.key_env) { return false }
+            if p.enabled && (p.model.is_empty() || !endpoint_ok(p.endpoint,p.kind=="local")) { return false }
+        } else if p.kind!="codex" && p.kind!="claude" { return false }
+    }
+    // Build indexes once. Invalid references must fail before recovery starts jobs.
+    let runs:Map<u64,u64>=[]
+    for i in 0..db.missions.len() {
+        let m=db.missions[i]
+        let .Some(r)=find_room(db,m.room) else { return false }
+        let room=db.rooms[r]
+        if !seen.insert(m.id) || !belongs(db,m.agent,room.project) { return false }
+        if m.mode!="persistent" && m.mode!="team" && m.mode!="direct" { return false }
+        if room.direct!=0 && (m.mode!="direct" || m.agent!=room.direct) { return false }
+        if m.status!="active" && m.status!="waiting" && m.status!="paused" && !terminal(m.status) { return false }
+        if (m.mode!="persistent" && (m.budget==0 || m.deadline==0)) ||
+            (m.budget!=0 && m.used>m.budget) || (m.deadline!=0 && m.deadline<=m.started) ||
+            m.used>1000000000000 || !check_profile(m.checks) { return false }
+        if !m.repository.is_empty() && (m.mode=="direct" || !belongs(db,m.developer,room.project)) { return false }
+        if !m.checkout.is_empty() && (!safe_name(m.checkout) || !m.checkout.starts_with("copy-") || !git_object_id(m.base)) { return false }
+        runs.insert(m.id,i)
+    }
+    let tasks:Map<u64,u64>=[]
+    let roots:Set<u64>=[]
+    let children:Set<u64>=[]
+    let reviewed:Set<u64>=[]
+    let pending:Set<u64>=[]
+    let counted=Vec.filled<u64>(db.missions.len(),0)
+    for i in 0..db.tasks.len() {
+        let t=db.tasks[i]
+        let .Some(m)=runs.lookup(t.mission) else { return false }
+        let run=db.missions[m]
+        if t.attempts>1000000000000 || t.seen_steps.len()>96 || t.stalled>4 || t.failed_checks>6 || t.web_failures>6 { return false }
+        if model_task(t.kind) {
+            if t.attempts>run.used-counted[m] { return false }
+            counted[m]+=t.attempts
+        }
+        let .Some(r)=find_room(db,run.room) else { return false }
+        if !seen.insert(t.id) || !belongs(db,t.agent,db.rooms[r].project) { return false }
+        if t.status!="running" && t.status!="queued" && t.status!="waiting" && t.status!="blocked" && !terminal(t.status) { return false }
+        if t.provider!=0 && find_provider(db,t.provider).is_none() { return false }
+        if t.reads.len()>3 || t.read_paths.len()>4 { return false }
+        for path in t.read_paths { if t.kind!="inspect" || !t.paths.contains(path) { return false } }
+        for query in t.reads { if !valid_query(query) { return false } }
+        if terminal(run.status) && !terminal(t.status) { return false }
+        if t.parent==0 {
+            if !roots.insert(t.mission) || t.depth!=0 || t.agent!=run.agent || terminal(run.status)!=terminal(t.status) { return false }
+            if run.mode=="direct" { if t.kind!="direct" { return false } }
+            else if t.kind!="lead" && t.kind!="review" { return false }
+        } else {
+            let .Some(parent)=tasks.lookup(t.parent) else { return false }
+            let p=db.tasks[parent]
+            if t.parent>=t.id || p.mission!=t.mission || t.depth>5 || p.depth+1!=t.depth { return false }
+            if t.kind=="visual" {
+                let .Some(target)=tasks.lookup(t.review_target) else { return false }
+                if !reviewed.insert(run.id) || t.agent!=run.visual_reviewer || run.visual_consent==0 || run.mode=="direct" || !run.web_checks || t.attempts>1 ||
+                    (t.review_target!=t.parent && db.tasks[target].kind!="change") ||
+                    db.tasks[target].mission!=run.id || !valid_shots(t.review_shots) || t.review_resume.len()>2200000 ||
+                    (!terminal(t.status) && t.review_resume.is_empty()) || p.kind=="visual" { return false }
+            } else if t.kind=="browser" || repo_task(t.kind) {
+                if t.agent!=p.agent { return false }
+                if repo_task(t.kind) && (run.mode=="direct" || t.agent!=run.developer) { return false }
+            } else if (t.kind!="question" && t.kind!="work") || t.depth>4 || run.mode=="direct" { return false }
+            if !terminal(t.status) {
+                if p.status!="blocked" { return false }
+                let _=children.insert(t.parent)
+            }
+        }
+        tasks.insert(t.id,i)
+    }
+    for i in 0..db.missions.len() {
+        if !roots.contains(db.missions[i].id) || counted[i]!=db.missions[i].used { return false }
+    }
+    for q in db.inbox {
+        if !seen.insert(q.id) || tasks.lookup(q.task).is_none() { return false }
+        if !q.resolved && !pending.insert(q.task) { return false }
+    }
+    for t in db.tasks {
+        if (t.status=="blocked")!=children.contains(t.id) || (t.status=="waiting")!=pending.contains(t.id) { return false }
+    }
+    for p in db.posts {
+        if !seen.insert(p.id) || find_room(db,p.room).is_none() { return false }
+        if p.task!=0 {
+            let .Some(t)=tasks.lookup(p.task) else { return false }
+            if db.tasks[t].mission!=p.mission || p.task>=p.id { return false }
+        }
+        for id in p.deliveries {
+            let .Some(a)=find_artifact(db,id) else { return false }
+            if p.agent==0 || id>=p.id || task_room(db,db.artifacts[a].task)!=p.room { return false }
+        }
+        if !valid_attachments(p.files) || (!p.files.is_empty() && (p.agent!=0 || p.mission==0 || (p.kind!="message" && p.kind!="steer"))) { return false }
+        if p.mission!=0 {
+            let .Some(m)=runs.lookup(p.mission) else { return false }
+            if db.missions[m].room!=p.room { return false }
+        }
+    }
+    for item in db.queue {
+        let .Some(i)=find_room(db,item.room) else { return false }
+        let room=db.rooms[i]
+        if !seen.insert(item.id) || !belongs(db,item.agent,room.project) || !valid_attachments(item.files) { return false }
+        if room.direct!=0 && (room.direct!=item.agent || item.mode!="direct") { return false }
+        if item.mode!="direct" && item.mode!="team" && item.mode!="persistent" { return false }
+        if item.text.trim().is_empty() || item.text.len()>24000 { return false }
+    }
+    for a in db.artifacts {
+        if !seen.insert(a.id) || tasks.lookup(a.task).is_none() || !safe_name(a.name) { return false }
+    }
+    for topic in db.topics {
+        if !seen.insert(topic.id) || find_project(db,topic.project).is_none() || topic.name.is_empty() { return false }
+    }
+    for r in db.relations {
+        if !seen.insert(r.id) || r.source==r.target || find_topic(db,r.project,r.source).is_none() || find_topic(db,r.project,r.target).is_none() { return false }
+    }
+    for n in db.notes {
+        if !seen.insert(n.id) || find_project(db,n.project).is_none() { return false }
+        if n.topic!=0 && find_topic(db,n.project,n.topic).is_none() { return false }
+        if n.review!="accepted" && n.review!="pending" { return false }
+        if n.agent!=0 && !belongs(db,n.agent,n.project) { return false }
+    }
+    for i in seen.items_view() { if i == 0 || i >= db.next_id { return false } }
+    true
+}
+
+// Old snapshots charged tools and model attempts together. Convert in memory
+// once. A read-only command never rewrites the file or answers a decision.
+priv fn upgrade_store(mut db:Store) -> bool {
+    if db.version!=1 { return db.version==2 }
+    if db.settings.calls==0 || db.settings.minutes==0 { return false }
+    if db.settings.calls==18 && db.settings.minutes==480 {
+        db.settings.calls=0
+        db.settings.minutes=0
+    }
+    let runs:Map<u64,u64>=[]
+    for i in 0..db.missions.len() {
+        let m=db.missions[i]
+        if m.budget==0 || m.used>m.budget || m.deadline<=m.started { return false }
+        runs.insert(m.id,i)
+    }
+    for t in db.tasks {
+        if model_task(t.kind) { continue }
+        let .Some(i)=runs.lookup(t.mission) else { return false }
+        if db.missions[i].used<t.attempts { return false }
+        db.missions[i].used-=t.attempts
+    }
+    db.version=2
+    true
+}
+
+pub fn open_store(home:str) -> Loaded needs { std.sys.Fs, std.sys.Env } {
+    let state=read_store(home)
+    if state.fresh || state.upgraded { state.db.settings.astra_roles=offers_astra(codex_catalog()) }
+    move state
+}
+
+pub fn read_store(home: str) -> Loaded needs { std.sys.Fs } {
+    let path = store_path(home)
+    let exists = try std.sys.Fs.exists(path)
+    if exists is .Err(_) { return Loaded { error: "Cannot inspect the agency folder." } }
+    if exists is .Ok(false) {
+        let db=agency_store()
+        db.settings.welcome_pending=true
+        return Loaded { db:move db, fresh:true }
+    }
+    let raw = std.sys.Fs.read_text(path) ?? ""
+    if !raw.is_empty() {
+        let result = try std.json.decode<Store>(raw)
+        if result is .Ok(saved) {
+            let db=saved.clone()
+            if upgrade_store(mut db) && valid_store(db) { return Loaded {db:move db,upgraded:saved.version==1} }
+        }
+    }
+    Loaded { error: "Agency data is damaged or incompatible. It was left untouched. Check agency.previous.json before restoring." }
+}
+
+// The rolling checkpoint is replaced again as soon as the next task starts.
+// Keep one byte-identical copy of the old-format state for rollback.
+priv fn original_store_path(home:str,previous:str) -> str {
+    let digest=step_digest(previous)
+    std.path.join(home,"agency.v1-${digest[0..16]}.json")
+}
+
+pub fn save_store(home: str, mut db: Store) -> bool needs { std.sys.Fs } {
+    if !valid_store(db) || db.revision >= 1000000000000 { return false }
+    if (try std.sys.Fs.make_dir_all(home)).is_err() { return false }
+    let path = store_path(home)
+    if std.sys.Fs.exists(path) ?? false {
+        let previous = std.sys.Fs.read_text(path) ?? ""
+        if previous.is_empty() { return false }
+        if field_number(std.json.Cursor.new(previous),"version")==1 {
+            let rollback=original_store_path(home,previous)
+            if std.sys.Fs.exists(rollback) ?? true {
+                if (std.sys.Fs.read_text(rollback) ?? "")!=previous { return false }
+            } else if (try std.sys.Fs.write_atomic(rollback,previous)).is_err() { return false }
+        }
+        let backup = std.path.join(home, "agency.previous.json")
+        if (try std.sys.Fs.write_atomic(backup, previous)).is_err() { return false }
+    }
+    db.revision += 1
+    let content = std.json.encode(db)
+    if (try std.sys.Fs.write_atomic(path, content)).is_err() {
+        db.revision -= 1
+        return false
+    }
+    true
+}
+
+pub fn belongs(db: Store, agent: u64, project: u64) -> bool {
+    if find_agent(db, agent) is .Some(a) { return db.agents[a].project == project }
+    false
+}
+
+pub fn dept_belongs(db: Store, dept: u64, project: u64) -> bool {
+    for d in db.departments { if d.id == dept && d.project == project { return true } }
+    false
+}
+
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name == "." || name.contains("..") || name.ends_with(".") { return false }
+    let base = lower(name.split(".")[0])
+    for alias in ["con","nul","aux","prn","com1","com2","com3","com4","com5","com6","com7","com8","com9","lpt1","lpt2","lpt3","lpt4","lpt5","lpt6","lpt7","lpt8","lpt9"] { if alias == base { return false } }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.') { return false }
+    }
+    !name.starts_with(".")
+}
+
+pub fn workdir(home: str, mission: u64, task: u64) -> str {
+    std.path.join(std.path.join(std.path.join(home, "runs"), "$mission"), "$task")
+}
+
+pub fn artifact_path(home: str, db: Store, item: Artifact) -> str {
+    let .Some(t) = find_task(db, item.task) else { return "" }
+    if !safe_name(item.name) { return "" }
+    let dir = workdir(home, db.tasks[t].mission, item.task)
+    std.path.join(dir, "${item.id}-${item.name}")
+}
+
+pub fn materialize(home: str, db: Store, start: u64) -> bool needs { std.sys.Fs } {
+    for i in start..db.artifacts.len() {
+        let file = db.artifacts[i]
+        let path = artifact_path(home, db, file)
+        let parent = std.path.parent(path) ?? ""
+        if parent.is_empty() || (try std.sys.Fs.make_dir_all(parent)).is_err() { return false }
+        if (try std.sys.Fs.write_atomic(path, file.body)).is_err() { return false }
+    }
+    true
+}
+
+test "invalid data does not silently reset an agency" {
+    provide { std.sys.MemFs } {
+        let db = agency_store()
+        assert valid_store(db)
+        assert save_store("state", mut db)
+        assert read_store("state").db.revision == 1
+        assert save_store("state", mut db)
+        assert std.sys.Fs.exists("state/agency.previous.json")?
+        std.sys.write_text("state/agency.json", "{bad")?
+        assert !read_store("state").error.is_empty()
+        assert std.sys.Fs.read_text("state/agency.json")? == "{bad"
+    }
+}
+
+test "isolated file names exclude traversal and device aliases" {
+    assert safe_name("plan-1.md")
+    assert !safe_name("../other")
+    assert !safe_name("C:\\secret")
+    assert !safe_name("NUL.txt")
+    assert !safe_name(".profile")
+}

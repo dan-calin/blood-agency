@@ -1,0 +1,404 @@
+namespace studio
+
+priv fn nav(mut v: ui.View<Msg>, key: str, symbol: str, title: str, active: bool, move action: Msg, note: str = "", level:u64=0) {
+    let st = hover(mut v, if active { 0x302026 } else { 0 })
+    v.row(key, ui.Box { h: .Fixed(36.0), style: st, pad: ui.Insets.xy(11.0,0.0), gap: 10.0, align: .Center }) { mut v =>
+        icon(mut v, "glyph", symbol, if active { ROSE } else { MUTE })
+        label(mut v, "title", title, 14.0, if active { TEXT } else { SUB }, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        status_mark(mut v,level)
+        if !note.is_empty() {
+            v.space()
+            if symbol == "inbox" { badge(mut v,"count",note,TEXT,RED) }
+            else { label(mut v,"shortcut",note,12.0,DIM) }
+        }
+    }
+    v.on_click(move action)
+}
+
+priv fn section(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(34.0), pad: ui.Insets.xy(7.0,0.0), align: .Center }) { mut v =>
+        label(mut v, "label", title, 11.5, DIM, ui.FACE_SEMIBOLD)
+        v.space()
+        icon_btn(mut v,"add","plus",move msg)
+    }
+}
+
+priv fn project_tree(s: State, mut v: ui.View<Msg>,levels:Map<u64,u64>) {
+    section(mut v,"projects","PROJECTS",act("form-project"))
+    context_target(mut v,"projects")
+    let pins=s.db.settings.pins
+    let groups:Vec<u64>=[]
+    let projects:Vec<u64>=[]
+    let rooms:Vec<u64>=[]
+    for g in s.db.groups { groups.push(g.id) }
+    for p in s.db.projects { projects.push(p.id) }
+    for r in s.db.rooms { rooms.push(r.id) }
+    let order=pin_order(projects,pins)
+    for gi in pin_order(groups,pins) {
+        let g=s.db.groups[gi]
+        let folded = selected(s.collapsed,g.id)
+        let group_level=if folded { levels.lookup(g.id) ?? 0 } else { 0u64 }
+        v.row("group-${g.id}", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+            let st = hover(mut v)
+            v.row("select", ui.Box { h: .Fill, style: st, align: .Center, pad: ui.Insets.xy(5.0,0.0), gap: 5.0 }) { mut v =>
+                icon(mut v,"chevron",if folded { "right" } else { "down" },DIM)
+                label(mut v,"group",agency.compact(g.name,if group_level>0 { 10 } else { 17 }),13.5,SUB,ui.FACE_MEDIUM)
+                if selected(pins,g.id) { icon(mut v,"pin","pin",MUTE) }
+                status_mark(mut v,group_level)
+            }
+            v.on_click(act("collapse",g.id))
+            icon_btn(mut v,"new","plus",act("add-project",g.id),DIM)
+        }
+        context_target(mut v,"group",g.id)
+        if folded { continue }
+        for pi in order {
+            let p=s.db.projects[pi]
+            if p.group != g.id || p.archived { continue }
+            let here = p.id == s.project
+            let project_level=levels.lookup(p.id) ?? 0
+            let st = hover(mut v)
+            v.row("p-${p.id}",ui.Box { h: .Fixed(35.0), style: st, align: .Center, gap: 9.0, pad: ui.Insets.xy(17.0,0.0) }) { mut v =>
+                icon(mut v,"cube","project",if here { ROSE } else { MUTE })
+                label(mut v,"name",agency.compact(p.name,if project_level>0 { 10 } else { 17 }),14.0,if here { TEXT } else { SUB },ui.FACE_SEMIBOLD)
+                if selected(pins,p.id) { icon(mut v,"pin","pin",MUTE) }
+                status_mark(mut v,project_level)
+            }
+            v.on_click(act("visit",p.id))
+            context_target(mut v,"project",p.id)
+            if !here { continue }
+            for ri in pin_order(rooms,pins) {
+                let r=s.db.rooms[ri]
+                if r.project != p.id || r.archived || r.direct != 0 { continue }
+                let active = s.room == r.id && s.page == "chat"
+                let room_level=if active { 0u64 } else { levels.lookup(r.id) ?? 0 }
+                let bg = hover(mut v, if active { 0x342126 } else { 0 })
+                v.row("r-${r.id}",ui.Box { h: .Fixed(34.0), style: bg, align: .Center, gap: 9.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+                    v.spacer("indent",.Fixed(16.0),.Fixed(1.0))
+                    icon(mut v,"hash","channel",if active { ROSE } else { DIM })
+                    label(mut v,"name",agency.compact(r.name,if room_level>0 { 10 } else { 17 }),13.5,if active { TEXT } else { SUB },ui.FACE_MEDIUM)
+                    if selected(pins,r.id) { icon(mut v,"pin","pin",MUTE) }
+                    status_mark(mut v,room_level)
+                }
+                v.on_click(act("open",r.id))
+                context_target(mut v,"room",r.id)
+            }
+            let btn = hover(mut v)
+            v.row("add-${p.id}",ui.Box { h: .Fixed(34.0), style: btn, align: .Center, gap: 9.0, pad: ui.Insets.xy(34.0,0.0) }) { mut v =>
+                icon(mut v,"plus","plus",DIM)
+                label(mut v,"text","Add channel",13.0,MUTE)
+            }
+            v.on_click(act("form-channel"))
+        }
+    }
+    let link = hover(mut v)
+    v.row("group-add",ui.Box { h: .Fixed(34.0), style: link, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+        icon(mut v,"folder","group",DIM)
+        label(mut v,"text","New group",13.0,MUTE)
+    }
+    v.on_click(act("form-group"))
+    context_target(mut v,"projects")
+    let archived=archive_count(s)
+    if archived>0 && !s.read_only {
+        nav(mut v,"archived","archive","Archived items",false,act("form-archive"))
+    }
+}
+
+priv fn direct_row(s: State, mut v: ui.View<Msg>, r: agency.Room, level: u64, narrow: bool) {
+    let active=s.room==r.id && s.page=="chat"
+    let bg=if active { panel(mut v,0x302026,7.0) } else { ui.StyleId.none() }
+    v.row("dm-${r.id}",ui.Box { h:.Fixed(36.0), align:.Center, style:bg, pad:ui.Insets.xy(3.0,0.0) }) { mut v =>
+        let st=hover(mut v)
+        v.row("open",ui.Box { h:.Fill, align:.Center, gap:9.0, style:st, pad:ui.Insets.xy(8.0,0.0) }) { mut v =>
+            icon(mut v,"glyph","chat",if active { ROSE } else { MUTE })
+            let limit:u64=if level>0 { if narrow { 6 } else { 9 } } else if narrow { 13 } else { 16 }
+            label(mut v,"name",agency.compact(r.name,limit),14.0,if active { TEXT } else { SUB },if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            if selected(s.db.settings.pins,r.id) { icon(mut v,"pin","pin",MUTE) }
+            status_mark(mut v,level)
+        }
+        v.on_click(act("open",r.id))
+        v.describe_click_label(r.name)
+        if !s.read_only { icon_btn(mut v,"close","close",act("close-chat",r.id),if active { SUB } else { DIM },"Close chat with ${agency.name_of(s.db,r.direct)}") }
+    }
+    context_target(mut v,"room",r.id)
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>, narrow: bool) {
+    let skin = panel(mut v, RAIL)
+    let size: f32 = if narrow { 216.0 } else { 238.0 }
+    v.col("rail", ui.Box { w: .Fixed(size), h: .Fill, style: skin }) { mut v =>
+        v.row("identity", ui.Box { h: .Fixed(68.0), pad: ui.Insets.xy(21.0,0.0), align: .Center, gap: 10.0 }) { mut v =>
+            brand(mut v)
+            label(mut v,"title","Blood Agency",if narrow { 16.0 } else { 18.0 },TEXT,ui.FACE_SEMIBOLD)
+        }
+        v.col("shortcuts",ui.Box { gap: 2.0, pad: ui.Insets.xy(12.0,3.0) }) { mut v =>
+            let new_bg = hover(mut v, SOFT, 8.0, 0x36363a)
+            v.row("new",ui.Box { h: .Fixed(39.0), pad: ui.Insets.xy(10.0,0.0), style: new_bg, gap: 6.0, align: .Center }) { mut v =>
+                icon(mut v,"write","edit",TEXT)
+                label(mut v,"title",if narrow { "Direct chat" } else { "New direct chat" },14.0,TEXT,ui.FACE_SEMIBOLD)
+                v.space()
+                label(mut v,"key","Ctrl N",11.5,MUTE)
+            }
+            v.on_click(act("form-chat"))
+            v.describe_click_label("New direct chat")
+            gap(mut v,"above",5.0)
+            nav(mut v,"search","search","Search",s.page=="search",act("search"),"Ctrl K")
+            let n = agency.pending(s.db)
+            nav(mut v,"inbox","inbox","Inbox",s.page=="inbox" || s.page=="brief",act("inbox"),if n==0 { "" } else { "$n" })
+        }
+        gap(mut v,"above",9.0)
+        rule(mut v,"begin")
+        v.scroll("tree",ui.Box { h: .Fill, pad: ui.Insets.xy(12.0,13.0), gap: 2.0 }) { mut v =>
+            let levels=activity_by_id(s)
+            project_tree(s,mut v,levels)
+            gap(mut v,"between",16.0)
+            section(mut v,"direct","DIRECT CHATS",act("form-chat"))
+            context_target(mut v,"directs")
+            let found = false
+            let closed:u64=0
+            let hidden_level:u64=0
+            let rooms:Vec<u64>=[]
+            for r in s.db.rooms { rooms.push(r.id) }
+            for j in pin_order(rooms,s.db.settings.pins,true) {
+                let r = s.db.rooms[j]
+                if r.direct == 0 || r.project != s.project { continue }
+                let level=levels.lookup(r.id) ?? 0
+                if r.archived {
+                    closed+=1
+                    hidden_level=std.num.max<u64>(hidden_level,level)
+                    continue
+                }
+                found = true
+                direct_row(s,mut v,r,level,narrow)
+            }
+            if closed>0 {
+                let title=if hidden_level>0 { "Closed chats" } else { "Closed chats ($closed)" }
+                nav(mut v,"closed","archive",title,false,act("form-closed-chats"),"",hidden_level)
+            }
+            if !found && closed==0 {
+                v.row("tip", ui.Box { pad: ui.Insets.xy(8.0,3.0) }) { mut v =>
+                    paragraph(mut v,"empty","Start a private chat with an agent.",12.5,DIM)
+                }
+                v.on_click(act("form-chat"))
+            }
+        }
+        rule(mut v,"end")
+        v.col("admin", ui.Box { gap: 2.0, pad: ui.Insets.xy(12.0,14.0) }) { mut v =>
+            nav(mut v,"skills","skills","Skill library",s.page=="skills",act("skills"))
+            nav(mut v,"providers","providers","Providers",s.page=="providers",act("providers"))
+            nav(mut v,"settings","settings","Settings",s.page=="settings",act("settings"))
+        }
+    }
+}
+
+priv fn tab(mut v: ui.View<Msg>, page: str, key: str, title: str, glyph_name: str, small: bool) {
+    let active = page == key || page == "run" && key == "board"
+    let st = hover(mut v, if active { SOFT } else { 0 }, 7.0)
+    v.row(key,ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(if small { 8.0 } else { 11.0 },0.0), gap: 7.0, style: st }) { mut v =>
+        if !small { icon(mut v,"glyph",glyph_name,if active { TEXT } else { MUTE }) }
+        label(mut v,"title",title,13.5,if active { TEXT } else { MUTE },ui.FACE_MEDIUM)
+    }
+    v.on_click(act(key))
+}
+
+priv fn page_title(key: str) -> str {
+    match key {
+        "inbox" | "brief" => "Inbox"
+        "skills" => "Skill library"
+        "search" => "Search"
+        "providers" => "Providers"
+        "settings" => "Settings"
+        _ => ""
+    }
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>, width: f32) {
+    let small = width < 1050.0
+    let name = page_title(s.page)
+    let p = s.db.projects[current_project(s)]
+    let r = s.db.rooms[current_room(s)]
+    v.row("top",ui.Box { h: .Fixed(61.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(if small { 15.0 } else { 22.0 },0.0) }) { mut v =>
+        icon_btn(mut v,"sidebar","sidebar",act("sidebar"),if s.db.settings.sidebar_hidden { TEXT } else { MUTE },
+            if s.db.settings.sidebar_hidden { "Show sidebar (Ctrl+B)" } else { "Hide sidebar (Ctrl+B)" })
+        if name.is_empty() {
+            let st = hover(mut v)
+            v.row("crumb",ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, style: st, pad: ui.Insets.xy(5.0,0.0) }) { mut v =>
+                icon(mut v,"project","project",MUTE)
+                label(mut v,"name",agency.compact(p.name,if small { 12 } else { 18 }),14.5,SUB,ui.FACE_MEDIUM)
+                icon(mut v,"drop","down",DIM)
+            }
+            v.on_click(act("form-project",s.project))
+            context_target(mut v,"project",s.project)
+            if s.page == "chat" && width > 945.0 {
+                label(mut v,"slash"," / ",14.0,DIM)
+                label(mut v,"room",agency.compact(r.name,if width<1180.0 { 13 } else { 23 }),14.5,TEXT,ui.FACE_SEMIBOLD)
+                context_target(mut v,"room",r.id)
+            }
+        } else {
+            label(mut v,"page",name,17.0,TEXT,ui.FACE_SEMIBOLD)
+        }
+        v.space()
+        tab(mut v,s.page,"chat","Chat","chat",small)
+        tab(mut v,s.page,"board","Board","board",small)
+        tab(mut v,s.page,"team","Team","team",small)
+        let pending=pending_notes(s)
+        tab(mut v,s.page,"memory",if pending>0 { "Memory ($pending)" } else { "Memory" },"memory",small)
+        if width >= 1090.0 && s.page == "chat" {
+            v.spacer("split",.Fixed(6.0),.Fixed(1.0))
+            icon_btn(mut v,"panel","panel",act("panel"),if s.show_team { SUB } else { DIM })
+        }
+    }
+    rule(mut v,"bar")
+}
+
+priv fn avatar_for(db: agency.Store, id: u64) -> u64 {
+    if agency.find_agent(db,id) is .Some(i) { return db.agents[i].avatar }
+    0
+}
+
+priv fn roster(s: State, mut v: ui.View<Msg>) {
+    let bg = panel(mut v,0x141415)
+    let people: u64 = 0
+    for a in s.db.agents { if a.project == s.project && a.active { people += 1 } }
+    v.col("roster", ui.Box { w: .Fixed(252.0), h: .Fill, style: bg }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed(62.0), align: .Center, gap: 9.0, pad: ui.Insets.xy(19.0,0.0) }) { mut v =>
+            label(mut v,"team","Project team",15.0,TEXT,ui.FACE_SEMIBOLD)
+            badge(mut v,"count","$people")
+            v.space()
+            icon_btn(mut v,"add","plus",act("form-agent"),SUB)
+        }
+        v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0,0.0), gap: 4.0 }) { mut v =>
+            for pass in 0..2u64 {
+                for a in s.db.agents {
+                    if a.project != s.project || !a.active { continue }
+                    let chief = a.id == lead(s)
+                    if (pass == 0) != chief { continue }
+                    let active = agency.busy(s.db,a.id)
+                    let st = hover(mut v)
+                    v.row("agent-${a.id}",ui.Box { h: .Fixed(58.0), gap: 11.0, pad: ui.Insets.xy(10.0,0.0), style: st, align: .Center }) { mut v =>
+                        avatar(mut v,"photo",a.avatar,36.0)
+                        v.col("person",ui.Box { gap: 3.0 }) { mut v =>
+                            v.row("name",ui.Box.row(7.0)) { mut v =>
+                                label(mut v,"name",agency.compact(a.name,13),14.0,TEXT,ui.FACE_SEMIBOLD)
+                                if chief { badge(mut v,"lead","Lead",ROSE,PINK_BG) }
+                                if active { badge(mut v,"busy","Busy",GREEN,0x1c352d) }
+                            }
+                            label(mut v,"role",agency.compact(a.role,22),12.5,MUTE)
+                        }
+                    }
+                    v.on_click(act("form-agent",a.id))
+                    context_target(mut v,"agent",a.id)
+                }
+            }
+            gap(mut v,"list-end",6.0)
+            nav(mut v,"manage","team","Manage team",false,act("team"))
+        }
+        rule(mut v,"line")
+        let c = s.db.settings
+        let st = hover(mut v,0,0.0)
+        v.col("limits",ui.Box { pad: ui.Insets.xy(20.0,21.0), gap: 10.0, style: st }) { mut v =>
+            v.row("name",ui.Box.row(8.0)) { mut v =>
+                icon(mut v,"shield","shield",MUTE)
+                label(mut v,"title","Run defaults",13.5,SUB,ui.FACE_SEMIBOLD)
+                v.space()
+                icon(mut v,"next","right",DIM)
+            }
+            v.row("parallel",ui.Box.row(5.0)) { mut v =>
+                label(mut v,"caption","Parallel tasks",12.5,MUTE)
+                v.space()
+                label(mut v,"value","${c.parallel}",13.0,SUB,ui.FACE_MEDIUM)
+            }
+            v.row("budget",ui.Box.row(5.0)) { mut v =>
+                label(mut v,"caption",mode_name(s.mode),12.5,MUTE)
+                v.space()
+                let cap=agency.model_limit(c,s.mode)
+                let value=if cap==0 { "No call limit" } else { agency.count_label(cap,"call") }
+                label(mut v,"value",value,12.5,if cap==0 { AMBER } else { SUB },ui.FACE_MEDIUM)
+            }
+        }
+        v.on_click(act("form-limits"))
+        v.describe_click_label("Edit run limits for all projects")
+    }
+}
+
+priv fn banner(s: State, mut v: ui.View<Msg>) {
+    let warning = !s.rt.error.is_empty() || s.read_only
+    let issue = warning || !s.error.is_empty() && s.form.page.is_empty()
+    let note = if s.read_only { s.lock_note.clone() } else if warning { s.rt.error.clone() }
+        else if issue { s.error.clone() } else if !s.info.is_empty() { s.info.clone() } else { s.rt.notice.clone() }
+    if note.is_empty() { return }
+    let bg = panel(mut v, if issue { PINK_BG } else { SOFT })
+    v.row("banner",ui.Box { style: bg, align: .Center, pad: ui.Insets.xy(20.0,6.0), gap: 10.0 }) { mut v =>
+        paragraph(mut v,"note",note,13.0,if issue { ROSE } else { SUB })
+        if warning && !s.read_only { button(mut v,"retry","Retry save",act("retry-save")) }
+        if !warning { icon_btn(mut v,"dismiss","close",act("dismiss")) }
+    }
+}
+
+priv fn render(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let height = v.height()
+    let bg = panel(mut v,BG)
+    v.stack("root",ui.Box { h: .Fill, style: bg }) { mut v =>
+        let touring=s.tour.step!=0
+        if show_start(s) {
+            start_view(s,mut v,height)
+            if !s.form.page.is_empty() {modal(s,mut v,height)}
+            return
+        }
+        v.row(if touring {"tour-workspace"} else {"agency"},ui.Box.fill()) { mut v =>
+            if !touring && s.form.page.is_empty() && s.menu.items.is_empty() && !agency.voice_busy(s.voice) {
+                v.key(.F {n:1},ui.Mods {},act("tour"))
+            }
+            v.key(.Char { ch: 'k' },ui.Mods { ctrl: true, cmd: true },act("search"))
+            v.key(.Char { ch: 'n' },ui.Mods { ctrl: true, cmd: true },act("form-chat"))
+            if s.page=="board" && s.form.page.is_empty() {
+                v.key(.Char {ch:'f'},ui.Mods {cmd:true},act("focus-board"))
+                v.key(.Char {ch:'f'},ui.Mods {cmd:true,ctrl:true},act("focus-board"))
+            }
+            if s.page=="chat" && s.form.page.is_empty() && !agency.voice_busy(s.voice) {
+                v.key(.Char {ch:'o'},ui.Mods {ctrl:true,cmd:true},act("choose-files"))
+                v.key(.Char {ch:'o'},ui.Mods {cmd:true},act("choose-files"))
+                v.key(.Char {ch:'v'},ui.Mods {cmd:true},act("paste-message"))
+                v.key(.Char {ch:'v'},ui.Mods {ctrl:true,cmd:true,shift:true},act("paste-image"))
+                v.key(.Char {ch:'v'},ui.Mods {cmd:true,shift:true},act("paste-image"))
+            }
+            if agency.voice_busy(s.voice) && s.form.page.is_empty() {
+                v.key(.Enter,ui.Mods {},act("voice-send"))
+            }
+            v.key(.Char { ch: 'k' },ui.Mods { cmd: true },act("search"))
+            v.key(.Char { ch: 'n' },ui.Mods { cmd: true },act("form-chat"))
+            v.key(.Escape,ui.Mods {},act("cancel"))
+            if s.page=="chat" && s.form.page.is_empty() { v.key(.F {n:10},ui.Mods {shift:true},act("context-chat")) }
+            if s.form.page.is_empty() {
+                v.key(.Char {ch:'b'},ui.Mods {cmd:true},act("sidebar"))
+                v.key(.Char {ch:'b'},ui.Mods {cmd:true,ctrl:true},act("sidebar"))
+            }
+            if touring || !s.db.settings.sidebar_hidden {
+                sidebar(s,mut v,width<1030.0)
+                vertical(mut v,"division")
+            }
+            v.col("main",ui.Box.fill()) { mut v =>
+                header(s,mut v,width)
+                banner(s,mut v)
+                v.row("work",ui.Box.fill()) { mut v =>
+                    if s.page == "chat" {
+                        chat(s,mut v,height)
+                        if s.show_team && width >= 1090.0 && s.side.task==0 {
+                            vertical(mut v,"division")
+                            roster(s,mut v)
+                        }
+                    } else { pages(s,mut v,width) }
+                    if !touring && s.side.task!=0 && !narrow_inspector(s,width) {
+                        vertical(mut v,"side-line")
+                        inspector(s,mut v,std.num.min<f32>(650.0,0.36*width))
+                    }
+                }
+            }
+        }
+        if touring { tour_view(s,mut v,width,height);return }
+        if narrow_inspector(s,width) { inspector_overlay(s,mut v,width) }
+        if !s.menu.items.is_empty() { context_view(s.menu,mut v,width,height) }
+        if !s.form.page.is_empty() { modal(s,mut v,height) }
+        if s.intro_ns<INTRO_NS { intro(mut v,s.intro_ns) }
+    }
+}

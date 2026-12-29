@@ -1,0 +1,275 @@
+namespace studio
+
+priv fn heading(mut v: ui.View<Msg>, title: str, subtitle: str, action: str = "", key: str = "", id: u64 = 0) {
+    v.row("heading",ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        v.col("text",ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v,"title",title,24.0,TEXT,ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            paragraph(mut v,"subtitle",subtitle,14.0,MUTE)
+        }
+        if !action.is_empty() { button(mut v,"cta",action,act(key,id),key!="brief") }
+    }
+    gap(mut v,"pad",3.0)
+}
+
+priv fn empty(mut v: ui.View<Msg>, symbol: str, title: str, detail: str, action: str = "", key: str = "") {
+    v.col("empty",ui.Box { gap: 10.0, pad: ui.Insets.xy(25.0,50.0), align: .Center }) { mut v =>
+        let st = panel(mut v,PINK_BG,14.0)
+        v.row("square",ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: st }) { mut v =>
+            icon(mut v,"glyph",symbol,ROSE)
+        }
+        centered(mut v,"title",title,18.0,TEXT,ui.FACE_SEMIBOLD)
+        centered(mut v,"body",detail,14.0,MUTE)
+        if !action.is_empty() { button(mut v,"action",action,act(key)) }
+    }
+}
+
+priv fn dept_row(s: State, mut v: ui.View<Msg>, id: u64, name: str, small: bool) {
+    v.col("dept-$id",ui.Box { gap: 3.0 }) { mut v =>
+        v.row("head",ui.Box { h: .Fixed(33.0), align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v,"dept","group")
+            label(mut v,"title",agency.compact(name,if small { 32 } else { 42 }),14.0,SUB,ui.FACE_SEMIBOLD)
+            v.space()
+            if id!=0 && !s.read_only { icon_btn(mut v,"delete","trash",act("form-delete-department",id),DIM,"Delete $name department") }
+            icon_btn(mut v,"add","plus",act("hire",id),MUTE,"Add an agent to $name")
+        }
+        context_target(mut v,"department",id)
+        rule(mut v)
+        let populated = false
+        for a in s.db.agents {
+            if a.project != s.project || a.dept != id { continue }
+            populated = true
+            let chief = lead(s)==a.id
+            let working = agency.busy(s.db,a.id)
+            let st = hover(mut v)
+            v.row("person-${a.id}",ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.row("edit",ui.Box { h: .Fixed(64.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(9.0,0.0), style: st }) { mut v =>
+                    avatar(mut v,"avatar",a.avatar,38.0)
+                    v.col("identity",ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("name",ui.Box.row(8.0)) { mut v =>
+                            label(mut v,"title",agency.compact(a.name,if small { 14 } else { 22 }),15.0,TEXT,ui.FACE_SEMIBOLD)
+                            if chief { badge(mut v,"lead","Lead",ROSE,PINK_BG) }
+                            if !a.active { badge(mut v,"paused","Paused",AMBER) }
+                            if working { badge(mut v,"busy","Working",GREEN,0x1a332a) }
+                        }
+                        label(mut v,"role",agency.compact(a.role,if small { 26 } else { 44 }),13.5,MUTE)
+                    }
+                    if !small {
+                        if a.browser { icon(mut v,"browser","browser",if s.db.settings.browser { GREEN } else { MUTE }) }
+                        label(mut v,"skills",if a.skills.len()==1 { "1 skill" } else { "${a.skills.len()} skills" },13.0,MUTE)
+                    }
+                    let choice=agency.agent_inference(s.db,a)
+                    if !small && (!choice.model.is_empty() || !choice.effort.is_empty()) {
+                        let detail=agent_model_label(choice.model,choice.effort)
+                        label(mut v,"engine",detail,12.5,SUB)
+                    }
+                    badge(mut v,"connection",agency.compact(agency.provider_name(s.db,a.provider),13),SUB)
+                    icon(mut v,"open","edit")
+                }
+                v.on_click(act("form-agent",a.id))
+                if a.active { button(mut v,"dm","Chat",act("form-chat",a.id)) }
+            }
+            context_target(mut v,"agent",a.id)
+        }
+        if !populated { button(mut v,"empty","Add first agent",act("hire",id)) }
+    }
+}
+
+priv fn team_page(s: State, mut v: ui.View<Msg>, small: bool) {
+    heading(mut v,"Project team","Edit an agent’s role, provider and skills. Select a lead from any department.","Add agent","form-agent")
+    v.row("actions",ui.Box.row(10.0)) { mut v =>
+        button(mut v,"department","New department",act("form-department"))
+        button(mut v,"project","Edit project",act("form-project",s.project))
+        button(mut v,"repo",if s.db.projects[current_project(s)].repository.is_empty() { "Connect Git" } else { "Git settings" },act("form-repo"))
+    }
+    dept_row(s,mut v,0,"Project office",small)
+    for d in s.db.departments { if d.project == s.project { dept_row(s,mut v,d.id,d.name,small) } }
+}
+
+priv fn skills_page(s: State, mut v: ui.View<Msg>) {
+    heading(mut v,"Agent skills","Create instructions or import a SKILL.md file. Assign skills from an agent profile.","Add skill","form-skill")
+    v.row("library-mode",ui.Box.row(9.0)) { mut v =>
+        input(mut v,"filter","Find a skill…",s.filter)
+        if s.discovering { button(mut v,"return","My library",act("library")) }
+        else { button(mut v,"discover","Discover installed",act("discover")) }
+    }
+    if s.discovering { installed_skills(s,mut v); return }
+    let count: u64 = 0
+    let query = agency.lower(s.filter)
+    for j in 0..s.db.skills.len() {
+        let a = s.db.skills[s.db.skills.len()-1-j]
+        if !query.is_empty() && !agency.lower(a.name).contains(query) { continue }
+        count += 1
+        if count>s.limit { button(mut v,"more","Load more skills",act("expand")); break }
+        let n: u64 = 0
+        for agent in s.db.agents { if agent.skills.contains(a.id) && agent.project==s.project { n += 1 } }
+        let st = hover(mut v)
+        v.row("skill-${a.id}",ui.Box { gap: 15.0, pad: ui.Insets.xy(10.0,10.0), style: st, align: .Center }) { mut v =>
+            icon(mut v,"glyph","skills",if a.origin=="Built in" { MUTE } else { ROSE })
+            v.col("detail",ui.Box { gap: 5.0 }) { mut v =>
+                v.row("name",ui.Box.row(9.0)) { mut v =>
+                    label(mut v,"title",agency.compact(a.name,29),15.0,TEXT,ui.FACE_SEMIBOLD)
+                    badge(mut v,"source",a.origin)
+                }
+                paragraph(mut v,"body",agency.compact(a.body,124),13.0,MUTE)
+            }
+            label(mut v,"users",if n==1 { "1 agent" } else { "$n agents" },12.5,if n>0 { GREEN } else { DIM })
+            icon(mut v,"right","right")
+        }
+        v.on_click(act("view-skill",a.id))
+    }
+    if count==0 { empty(mut v,"search","No matching skills","Try a shorter phrase.") }
+}
+
+priv fn installed_skills(s: State, mut v: ui.View<Msg>) {
+    paragraph(mut v,"label","Local SKILL.md files in Agents, Codex and Claude. Choose a document to review it before importing.",13.5,MUTE)
+    let n:u64=0
+    let query=agency.lower(s.filter)
+    for i in 0..s.catalog.len() {
+        let item=s.catalog[i]
+        if !query.is_empty() && !agency.lower(item.name).contains(query) { continue }
+        n+=1
+        if n>s.limit { button(mut v,"more","Load more",act("expand")); break }
+        let st=hover(mut v)
+        v.row("source-$i",ui.Box { h:.Fixed(46.0),style:st,align:.Center,gap:11.0,pad:ui.Insets.xy(9.0,4.0) }) { mut v =>
+            icon(mut v,"file","skills",ROSE)
+            label(mut v,"name",agency.compact(item.name,35),14.0,TEXT,ui.FACE_MEDIUM)
+            v.space()
+            badge(mut v,"origin",item.origin)
+            icon(mut v,"review","right")
+        }
+        v.on_click(act("review-skill",i))
+    }
+    if n==0 { empty(mut v,"skills","No matching documents","Use Add skill to import any Markdown file by path.") }
+}
+
+priv fn testable(status:str) -> bool {
+    status=="CLI found" || status=="Configured"
+}
+
+priv fn connection_state(s:State,i:u64) -> str {
+    if i>=s.provider_status.len() || i>=s.db.providers.len() { return "Unknown" }
+    let status=s.provider_status[i]
+    if !testable(status) { return status.clone() }
+    let id=s.db.providers[i].id
+    if s.rt.test_provider==id || s.rt.probing==id { return "Testing…" }
+    s.rt.tests.lookup(id) ?? "Not tested"
+}
+
+priv fn test_color(state:str) -> u32 {
+    if state=="Test passed" || state=="Responded" { GREEN }
+    else if state=="Not tested" || state=="Disabled" || state=="Testing…" { MUTE }
+    else { AMBER }
+}
+
+priv fn providers_page(s: State, mut v: ui.View<Msg>, small: bool) {
+    heading(mut v,"AI providers","Use existing CLI sessions or your own chat completions endpoint. No account linking is required.","Add provider","form-provider")
+    onboarding_links(mut v)
+    v.row("status",ui.Box.row(12.0)) { mut v =>
+        button(mut v,"refresh","Refresh status",act("refresh"))
+        button(mut v,"apply","Set team provider",act("form-team-provider"))
+        paragraph(mut v,"note","Refresh is local. Test sends one model request.",13.0,MUTE)
+    }
+    for i in 0..s.db.providers.len() {
+        let p = s.db.providers[i]
+        let def = p.id==s.db.settings.default_provider
+        let status = if i<s.provider_status.len() { s.provider_status[i].clone() } else { "Unknown" }
+        let detail = if p.kind=="codex" || p.kind=="claude" {
+            if p.model.is_empty() { "Default connection model" } else { p.model.clone() }
+        } else if p.endpoint.is_empty() { "Set an endpoint and model" }
+            else { "${agency.host_for(p.endpoint)}  ·  ${p.model}" }
+        let good = testable(status)
+        let state=connection_state(s,i)
+        v.col("provider-${p.id}",ui.Box { gap: 14.0 }) { mut v =>
+            rule(mut v)
+            v.row("line",ui.Box { gap: 12.0, pad: ui.Insets.xy(3.0,8.0), align: .Center }) { mut v =>
+                icon(mut v,"glyph",if p.kind=="custom" { "browser" } else { "providers" },if p.enabled { SUB } else { DIM })
+                v.col("text",ui.Box { gap: 6.0 }) { mut v =>
+                    v.row("name",ui.Box.row(9.0)) { mut v =>
+                        label(mut v,"name",agency.compact(p.name,if small { 14 } else { 25 }),16.0,TEXT,ui.FACE_SEMIBOLD)
+                        if def { badge(mut v,"default","Default",ROSE,PINK_BG) }
+                    }
+                    paragraph(mut v,"subtitle",if good { "$status  ·  $detail" } else { detail.clone() },13.0,MUTE)
+                }
+                badge(mut v,"state",state,test_color(state))
+                if good && s.rt.probing==0 { button(mut v,"test","Test",act("form-probe",p.id)) }
+                if !def && p.enabled { button(mut v,"default","Set default",act("default",p.id)) }
+                icon_btn(mut v,"edit","edit",act("form-provider",p.id),SUB,"Edit ${p.name}")
+            }
+        }
+    }
+    rule(mut v,"last")
+    paragraph(mut v,"policy","Tests check the connection for this session. Agent models can differ. Change existing agents in Team or use Set team provider. The default applies to new hires.",13.0,MUTE)
+}
+
+priv fn pref(mut v: ui.View<Msg>, key: str, title: str, value: bool) {
+    toggler(mut v,key,title,value,act("pref-$key",if value { 0 } else { 1 }))
+}
+
+priv fn settings_page(s: State, mut v: ui.View<Msg>) {
+    let c = s.db.settings
+    heading(mut v,"Agency settings","These preferences apply to all projects on this device.","Edit limits","form-limits")
+    v.row("summary",ui.Box.row(10.0)) { mut v =>
+        badge(mut v,"parallel","${c.parallel} parallel tasks",SUB)
+        badge(mut v,"calls","Persistent  ·  ${agency.persistent_limits(c)}",SUB)
+        badge(mut v,"duration","${c.idle_minutes} min idle",SUB)
+        badge(mut v,"retries",if c.retries==1 { "1 retry" } else { "${c.retries} retries" },SUB)
+    }
+    v.row("preferred",ui.Box.row(15.0)) { mut v =>
+        v.col("default",ui.Box { gap:5.0 }) { mut v =>
+            label(mut v,"title","Default provider",16.0,TEXT,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"explain","New projects and hires use this connection. Existing agent assignments stay as they are.",12.5,MUTE)
+        }
+        let name=agency.provider_name(s.db,c.default_provider)
+        button(mut v,"choose",agency.compact(name,20),act("form-default-provider"))
+    }
+    pref(mut v,"astra-roles","Use Astra 6.3 by role for Codex",c.astra_roles)
+    paragraph(mut v,"allocation","High for development, architecture and UX. Medium for research and QA. Low for routine editing. Agent overrides take priority.",12.5,MUTE)
+    voice_preferences(s,mut v)
+    pref(mut v,"startup-motion","Play the Blood logo on startup",c.startup_motion)
+    pref(mut v,"welcome-motion","Animate the welcome drop",c.welcome_motion)
+    onboarding_links(mut v)
+    rule(mut v,"policy")
+    v.col("permissions",ui.Box { gap: 3.0 }) { mut v =>
+        label(mut v,"heading","Lead permissions",16.0,TEXT,ui.FACE_SEMIBOLD)
+        gap(mut v,"after",6.0)
+        pref(mut v,"delegation","Let the lead delegate to specialists",c.delegation)
+        pref(mut v,"questions","Allow agents to ask each other questions",c.questions)
+        pref(mut v,"drafts","Save generated files to isolated draft folders",c.drafts)
+        pref(mut v,"auto-resume","Resume persistent runs when Blood Agency reopens",c.auto_resume)
+        paragraph(mut v,"detail","Loop protection pauses repeated work in Inbox. Keep the app open or run the CLI worker for overnight work.",12.5,MUTE)
+    }
+    rule(mut v,"graph")
+    v.col("memory",ui.Box { gap: 3.0 }) { mut v =>
+        label(mut v,"heading","Project memory",16.0,TEXT,ui.FACE_SEMIBOLD)
+        pref(mut v,"recall","Recall approved observations in project runs",c.recall)
+        pref(mut v,"suggestions","Let agents suggest new observations for review",c.suggestions)
+        paragraph(mut v,"help","Suggestions stay out of future prompts until you accept them. Direct chats use their own history.",12.5,MUTE)
+    }
+    rule(mut v,"tools")
+    v.col("browser",ui.Box { gap: 6.0 }) { mut v =>
+        v.row("header",ui.Box.row(10.0)) { mut v =>
+            label(mut v,"title","Blood Browser",16.0,TEXT,ui.FACE_SEMIBOLD)
+            badge(mut v,"state",if s.browser_ok { "CLI found" } else { "Not installed" },if s.browser_ok { GREEN } else { AMBER })
+        }
+        pref(mut v,"browser","Allow public page reads for approved agents",c.browser)
+        paragraph(mut v,"tip","Enable access on each profile too. Edit limits to change the allowed hosts.",12.5,MUTE)
+        paragraph(mut v,"domains",if c.domains.is_empty() { "No hosts allowed" } else { c.domains.clone() },13.0,SUB)
+    }
+    rule(mut v,"alerts")
+    v.col("notify",ui.Box { gap: 4.0 }) { mut v =>
+        v.row("header",ui.Box.row(10.0)) { mut v =>
+            label(mut v,"title","Notifications",16.0,TEXT,ui.FACE_SEMIBOLD)
+            v.space()
+            button(mut v,"test","Test desktop alert",act("test-alert"))
+        }
+        pref(mut v,"notifications","Show a desktop alert when an agent needs you",c.notifications)
+        pref(mut v,"webhook","Send the decision ID to my HTTPS webhook",c.webhook)
+        paragraph(mut v,"help","Set BLOOD_AGENCY_WEBHOOK before launch. Messages and answers stay out of notifications.",12.5,MUTE)
+    }
+    rule(mut v,"local")
+    v.row("storage",ui.Box.row(12.0)) { mut v =>
+        paragraph(mut v,"path",s.rt.home,13.0,MUTE)
+        button(mut v,"open","Show data folder",act("view-home"))
+    }
+}

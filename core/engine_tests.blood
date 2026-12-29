@@ -1,0 +1,162 @@
+namespace agency
+
+priv fn begin_fixture(mut db: Store) -> u64 {
+    let run = start(mut db, 101, 102, "persistent", "Make a launch plan.", 1000)
+    assert run.id > 0
+    claim(mut db, 1010)
+}
+
+test "lead delegates in parallel and reviews only after both handoffs" {
+    let db = agency_store()
+    let lead = begin_fixture(mut db)
+    receive(mut db, lead, 1, Reply { action: "delegate", tasks: [
+        Assignment { target: 104, task: "Build" }, Assignment { target: 106, task: "Design" }
+    ] }, 1020)
+    let x = claim(mut db, 1030)
+    let y = claim(mut db, 1030)
+    assert x > 0 && y > 0 && x != y
+    assert running(db) == 2
+    receive(mut db, x, 1, Reply { text: "Built", files: [FileDraft { name: "test.json", body: "{}" }] }, 1040)
+    assert claim(mut db, 1050) == 0
+    receive(mut db, y, 1, Reply { text: "Designed" }, 1060)
+    assert db.tasks[0].context.contains("Built") && db.tasks[0].context.contains("Designed")
+    assert db.tasks[0].kind == "review"
+    assert claim(mut db, 1070) == lead
+    receive(mut db, lead, 2, Reply { text: "Ready to review." }, 1080)
+    assert db.missions[0].status == "done"
+    assert db.missions[0].used == 4
+    assert db.artifacts[0].verified == "JSON parsed"
+    assert valid_store(db)
+}
+
+test "teammate question returns to sender and prevents recursion" {
+    let db = agency_store()
+    let lead = begin_fixture(mut db)
+    receive(mut db, lead, 1, Reply { action: "delegate", tasks: [Assignment { target: 104, task: "Build" }] }, 1100)
+    let dev = claim(mut db, 1120)
+    receive(mut db, dev, 1, Reply { action: "ask", tasks: [Assignment { target: 106, task: "What color?" }] }, 1130)
+    let design = claim(mut db, 1140)
+    receive(mut db, design, 1, Reply { action: "ask", tasks: [Assignment { target: 104, task: "Loop" }] }, 1150)
+    assert pending(db) == 1 && db.missions[0].status == "waiting"
+    let q = db.inbox[0].id
+    assert answer(mut db, q, "Use red", 1160).error.is_empty()
+    assert !answer(mut db, q, "duplicate", 1170).error.is_empty()
+    assert claim(mut db, 1170) == design
+    receive(mut db, design, 2, Reply { text: "Red" }, 1180)
+    assert claim(mut db, 1190) == dev
+    assert db.tasks[1].context.contains("Red")
+}
+
+test "limit needs explicit extension and late replies never revive cancelled work" {
+    let db = agency_store()
+    db.settings.calls = 1
+    let lead = begin_fixture(mut db)
+    receive(mut db, lead, 1, Reply { action: "delegate", tasks: [Assignment { target: 104, task: "Build" }] }, 1020)
+    assert claim(mut db, 1030) == 0
+    let q = db.inbox[0].id
+    assert !answer(mut db, q, "no", 1030).error.is_empty()
+    assert answer(mut db, q, "extend", 1040).error.is_empty()
+    let task = claim(mut db, 1050)
+    let run = db.missions[0].id
+    let _ = cancel_run(mut db, run, 1100)
+    receive(mut db, task, 1, Reply { text: "Must be ignored" }, 1200)
+    assert db.missions[0].status == "cancelled"
+    assert db.tasks[1].result.is_empty()
+    assert !has_work(db)
+}
+
+test "restoring a checkpoint resumes only persistent work and ignores stale attempts" {
+    let db = agency_store()
+    let task = begin_fixture(mut db)
+    let _ = start(mut db, 101, 104, "direct", "Another", 1100)
+    assert recover(mut db, 2000)
+    assert db.missions[1].status == "paused"
+    assert claim(mut db, 2100) == task
+    receive(mut db, task, 1, Reply { text: "stale" }, 2200)
+    assert db.tasks[0].status == "running"
+    fail_task(mut db, task, "Temporary", true, 2200)
+    assert claim(mut db, 2300) == 0
+    assert claim(mut db, 12200) == task
+    fail_task(mut db, task, "Temporary", true, 12300)
+    assert pending(db) == 1
+    assert db.tasks[0].status == "waiting"
+}
+
+test "direct chat cannot delegate or export a path outside its run" {
+    let db = agency_store()
+    let room = room_create(mut db, 100, 104, "Private")
+    let _ = start(mut db, room.id, 102, "persistent", "Help", 1)
+    let task = claim(mut db, 2)
+    assert db.tasks[0].agent == 104
+    assert db.missions[0].mode == "direct"
+    receive(mut db, task, 1, Reply { action: "delegate", tasks: [Assignment { target: 106, task: "Private" }] }, 3)
+    assert db.tasks.len() == 1 && pending(db) == 1
+    let q = db.inbox[0].id
+    let _ = answer(mut db, q, "Finish", 4)
+    assert claim(mut db, 5) == task
+    receive(mut db, task, 2, Reply { text: "File", files: [FileDraft { name: "../outside.txt", body: "X" }] }, 6)
+    assert db.artifacts.is_empty() && pending(db) == 1
+}
+
+test "wall clock expiration interrupts active jobs and requires only one extension" {
+    let db=agency_store()
+    db.settings.minutes=1
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply { action:"delegate",tasks:[
+        Assignment { target:104,task:"Code" },Assignment { target:106,task:"Design" }
+    ] },1020)
+    let one=claim(mut db,1030)
+    let two=claim(mut db,1030)
+    assert running(db)==2
+    assert !expire_runs(mut db,60999)
+    receive(mut db,one,1,Reply { text:"too late" },61000)
+    assert running(db)==0 && pending(db)==1 && !has_work(db)
+    assert !expire_runs(mut db,62000)
+    let q=db.inbox[0].id
+    assert answer(mut db,q,"extend",62001).error.is_empty()
+    assert claim(mut db,62002)==one
+    assert claim(mut db,62002)==two
+    receive(mut db,two,1,Reply { text:"old attempt" },62003)
+    assert db.tasks[2].status=="running" && db.tasks[2].result.is_empty()
+}
+
+test "a direct chat extension keeps the direct mode cap" {
+    let db=agency_store()
+    let _=start(mut db,101,104,"direct","A question",0)
+    let _=claim(mut db,1)
+    assert expire_runs(mut db,3600001)
+    let q=db.inbox[0].id
+    let _=answer(mut db,q,"extend",3700000)
+    assert db.missions[0].budget==6
+    assert db.missions[0].deadline==7300000
+}
+
+test "a long review includes the owner decision and evidence from every reporting department" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"owner",text:"Which channel?"},1020)
+    let question=db.inbox[0].id
+    let _=answer(mut db,question,"Controlled owner decision",1030)
+    assert claim(mut db,1040)==lead
+    receive(mut db,lead,2,Reply {action:"delegate",tasks:[
+        Assignment {target:104,task:"Code"},Assignment {target:106,task:"Design"},
+        Assignment {target:108,task:"Market"},Assignment {target:110,task:"Research"}
+    ]},1050)
+    for id in [104u64,106u64,108u64,110u64] {
+        let job=claim(mut db,1060)
+        let report="Evidence-$id "
+        for _i in 0..430u64 { report.push("verifică raportul — ") }
+        report.push("Finding-$id")
+        receive(mut db,job,1,Reply {text:move report,files:[FileDraft {name:"work-$id.md",body:"Evidence"}]},1070)
+    }
+    assert db.tasks[0].context.len()>18000
+    assert claim(mut db,1080)==lead
+    let review=prompt_for(db,db.tasks[0])
+    assert review.contains("Controlled owner decision")
+    for id in [104u64,106u64,108u64,110u64] {
+        assert review.contains("Evidence-$id") && review.contains("Finding-$id")
+        assert review.contains("work-$id.md")
+    }
+    assert review.len()<23500
+    assert db.missions[0].used==7
+}

@@ -1,0 +1,305 @@
+namespace agency
+
+pub struct Outcome {
+    pub id: u64 = 0
+    pub error: str = ""
+}
+
+pub fn problem(text: str) -> Outcome { Outcome { error: text.clone() } }
+pub fn ok(id: u64) -> Outcome { Outcome { id } }
+
+pub fn group_create(mut db: Store, name: str) -> Outcome {
+    let title = compact(name, 48)
+    if title.is_empty() { return problem("Give your group a name.") }
+    for g in db.groups { if lower(g.name) == lower(title) { return problem("That group already exists.") } }
+    let id = take_id(mut db)
+    db.groups.push(Group { id, name: move title })
+    ok(id)
+}
+
+pub fn project_edit(mut db: Store, id: u64, group: u64, name: str, brief: str, preset: str) -> Outcome {
+    let title = compact(name, 64)
+    if title.is_empty() { return problem("Give your project a name.") }
+    for p in db.projects {
+        if p.group == group && p.id != id && lower(p.name) == lower(title) { return problem("Choose a unique project name in this group.") }
+    }
+    let found = false
+    for g in db.groups { if g.id == group { found = true } }
+    if !found { return problem("Select a project group.") }
+    if id == 0 {
+        let created = new_project(mut db, group, title, brief, preset)
+        if created == 0 { return problem("Unknown team preset. Choose a team from the preset list.") }
+        return ok(created)
+    }
+    let .Some(ix) = find_project(db, id) else { return problem("Project not found.") }
+    db.projects[ix].name = move title
+    db.projects[ix].group = group
+    db.projects[ix].brief = cut(brief.trim(), 6000)
+    ok(id)
+}
+
+pub fn department_create(mut db: Store, project: u64, name: str) -> Outcome {
+    let title = compact(name, 42)
+    if title.is_empty() { return problem("Give your department a name.") }
+    if find_project(db, project).is_none() { return problem("Project not found.") }
+    for d in db.departments {
+        if d.project == project && lower(d.name) == lower(title) { return problem("That department already exists.") }
+    }
+    let id = take_id(mut db)
+    db.departments.push(Department { id, project, name: move title })
+    ok(id)
+}
+
+// Project office (0) is the permanent home for unassigned members. Validate
+// both departments before moving anyone, including a paused agent or the lead.
+pub fn delete_department(mut db: Store, id: u64, destination: u64 = 0) -> Outcome {
+    if id == 0 { return problem("Choose a department. Project office is permanent.") }
+    let project: u64 = 0
+    for d in db.departments { if d.id == id { project = d.project; break } }
+    if project == 0 { return problem("Department not found.") }
+    if id == destination || (destination != 0 && !dept_belongs(db,destination,project)) {
+        return problem("Move members to another department in this project or to Project office.")
+    }
+    for a in mut db.agents {
+        if a.project == project && a.dept == id { a.dept = destination }
+    }
+    db.departments.retain(|d| d.id != id)
+    ok(id)
+}
+
+// Closing a direct conversation only changes its sidebar visibility. Existing
+// jobs, decisions, history and the original recipient keep the same room ID.
+pub fn set_chat_closed(mut db: Store, id: u64, closed: bool) -> Outcome {
+    let .Some(i) = find_room(db,id) else { return problem("Direct chat not found.") }
+    if db.rooms[i].direct == 0 { return problem("This action is only available for direct chats.") }
+    db.rooms[i].archived = closed
+    ok(id)
+}
+
+pub fn room_create(mut db: Store, project: u64, direct: u64, name: str) -> Outcome {
+    let .Some(target)=find_project(db,project) else { return problem("Project not found.") }
+    if db.projects[target].archived { return problem("Restore this project first.") }
+    let title = compact(name, 64)
+    if direct==0 {
+        for room in db.rooms {
+            if room.project==project && room.direct==0 && lower(room.name)==lower(title) {
+                return problem(if room.archived { "Restore the archived channel or choose a different name." } else { "That channel already exists in this project." })
+            }
+        }
+    }
+    if direct != 0 {
+        let .Some(a) = find_agent(db, direct) else { return problem("Choose an agent.") }
+        if !db.agents[a].active || db.agents[a].project != project { return problem("Choose an active agent from this team.") }
+        if title.is_empty() { title = db.agents[a].name.clone() }
+    }
+    if title.is_empty() { return problem("Give this conversation a name.") }
+    let id = take_id(mut db)
+    db.rooms.push(Room { id, project, direct, name: move title })
+    ok(id)
+}
+
+pub fn make_lead(mut db: Store, id: u64) -> Outcome {
+    let .Some(a) = find_agent(db, id) else { return problem("Agent not found.") }
+    let .Some(p) = find_project(db, db.agents[a].project) else { return problem("Project not found.") }
+    if !db.agents[a].active { return problem("Activate this agent before promoting them.") }
+    db.projects[p].lead = id
+    ok(id)
+}
+
+pub fn has_skill(db: Store, id: u64) -> bool {
+    for skill in db.skills { if skill.id == id { return true } }
+    false
+}
+
+pub fn agent_edit(mut db: Store, move agent: Agent) -> Outcome {
+    let a = move agent
+    let .Some(p) = find_project(db, a.project) else { return problem("Choose a project.") }
+    let lead = db.projects[p].lead
+    a.name = compact(a.name, 38)
+    a.role = compact(a.role, 56)
+    a.instructions = cut(a.instructions.trim(), 8000)
+    if a.name.is_empty() || a.role.is_empty() { return problem("Enter a name and job title.") }
+    if a.dept != 0 && !dept_belongs(db, a.dept, a.project) { return problem("Choose a department in this project.") }
+    let .Some(conn)=find_provider(db,a.provider) else { return problem("Choose a provider.") }
+    a.model=a.model.trim()
+    a.effort=lower(a.effort.trim())
+    let issue=model_issue(db.providers[conn].kind,provider_model(db.providers[conn],a.model),a.effort)
+    if !issue.is_empty() { return problem(issue) }
+    for other in db.agents {
+        if other.project == a.project && other.id != a.id && lower(other.name) == lower(a.name) { return problem("An agent on this team already has that name.") }
+    }
+    for skill in a.skills { if !has_skill(db, skill) { return problem("One of the selected skills is missing.") } }
+    if a.id == 0 {
+        let id = take_id(mut db)
+        a.id = id
+        a.avatar = 1 + (db.agents.len() % 7)
+        db.agents.push(move a)
+        return ok(id)
+    }
+    let id = a.id
+    if lead == id && !a.active { return problem("Appoint a different lead first.") }
+    let .Some(i) = find_agent(db, id) else { return problem("Agent not found.") }
+    if db.agents[i].project != a.project { return problem("You cannot move an agent between projects.") }
+    db.agents[i] = move a
+    ok(id)
+}
+
+pub fn skill_create(mut db: Store, name: str, body: str, origin: str) -> Outcome {
+    let title = compact(name, 62)
+    let text = body.trim()
+    if title.is_empty() || text.is_empty() { return problem("Enter the skill name and its instructions.") }
+    if text.len() > 65536 { return problem("Skills can contain up to 64 KiB. Trim this file before importing.") }
+    for s in db.skills {
+        if lower(s.name) == lower(title) { return problem("That skill name is already in use.") }
+    }
+    let id = take_id(mut db)
+    db.skills.push(Skill { id, name: move title, body: move text, origin: origin.clone() })
+    ok(id)
+}
+
+pub fn remember(mut db: Store, project: u64, body: str, at: u64) -> Outcome {
+    observe(mut db,project,0,body,at)
+}
+
+pub fn valid_env(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'A' && b <= 'Z' || b == '_' || i > 0 && b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+pub fn host_for(url: str) -> str {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "" }
+    if url.len() > 2048 || url.contains("@") || url.contains("\\") || url.contains("\"") || url.contains("#") { return "" }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b > 126 { return "" }
+    }
+    let start: u64 = if url.starts_with("https://") { 8 } else { 7 }
+    let tail = url[start..url.len()].clone()
+    let segments = tail.split("/")
+    let authority = segments[0].clone()
+    let parts = authority.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { return "" }
+    if parts.len() == 2 && (number(parts[1]) == 0 || number(parts[1]) > 65535) { return "" }
+    let host = lower(parts[0])
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") { return "" }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '.' || b == '-') { return "" }
+    }
+    move host
+}
+
+pub fn endpoint_ok(url: str, local: bool) -> bool {
+    let host = host_for(url)
+    if host.is_empty() || url.contains("?") { return false }
+    let loopback = host == "127.0.0.1" || host == "localhost"
+    if local { return loopback }
+    loopback || url.starts_with("https://")
+}
+
+pub fn allowed_page(settings: Settings, agent: Agent, url: str) -> bool {
+    if !settings.browser || !agent.browser || !url.starts_with("https://") { return false }
+    let host = host_for(url)
+    if host.is_empty() || !host.contains(".") || host.ends_with(".local") || host.ends_with(".localhost") { return false }
+    let tail = url[8..url.len()].clone()
+    let parts = tail.split("/")
+    if host.byte(host.len() - 1) < 'a' || parts[0].contains(":") { return false }
+    for d in settings.domains.split(",") {
+        if host == lower(d.trim()) { return true }
+    }
+    false
+}
+
+pub fn provider_edit(mut db: Store, move input: Provider) -> Outcome {
+    let p = move input
+    p.name = compact(p.name, 48)
+    p.model = compact(p.model, 130)
+    p.endpoint = p.endpoint.trim()
+    p.key_env = p.key_env.trim()
+    if p.name.is_empty() { return problem("Name this connection.") }
+    if p.kind == "custom" || p.kind == "local" {
+        if p.enabled && (!endpoint_ok(p.endpoint, p.kind == "local") || p.model.is_empty()) {
+            return problem("Enter a model and a full HTTPS or local chat completions URL.")
+        }
+        if !p.key_env.is_empty() && !valid_env(p.key_env) { return problem("Use the name of an environment variable, never the key itself.") }
+    } else if p.kind != "codex" && p.kind != "claude" { return problem("Unknown connection type.") }
+    if p.id == 0 {
+        let id = take_id(mut db)
+        p.id = id
+        db.providers.push(move p)
+        return ok(id)
+    }
+    let id = p.id
+    let .Some(i) = find_provider(db, id) else { return problem("Connection not found.") }
+    if p.kind != db.providers[i].kind { return problem("The provider type cannot be changed.") }
+    db.providers[i] = move p
+    ok(id)
+}
+
+pub fn assign_team(mut db: Store, project: u64, provider: u64) -> Outcome {
+    let .Some(c)=find_provider(db,provider) else { return problem("Choose a provider.") }
+    if !db.providers[c].enabled { return problem("Enable this connection first.") }
+    if find_project(db,project).is_none() { return problem("Choose a project.") }
+    for m in db.missions {
+        if !terminal(m.status) && find_room(db,m.room) is .Some(r) && db.rooms[r].project==project {
+            return problem("Finish or stop this project's open runs before switching the team provider.")
+        }
+    }
+    for a in mut db.agents {
+        if a.project==project { switch_provider(mut a,provider) }
+    }
+    ok(project)
+}
+
+test "team provider selection stays in one project and never reroutes open work" {
+    let db=agency_store()
+    let _=new_project(mut db,10,"Other","","lead")
+    assert assign_team(mut db,100,3).error.is_empty()
+    assert db.agents[0].provider==3 && db.agents[4].provider==3 && db.agents[5].provider==1
+    let _=start(mut db,101,102,"persistent","Keep assignments stable",1000)
+    assert !assign_team(mut db,100,2).error.is_empty()
+    assert db.agents[0].provider==3
+}
+
+pub fn suggest(role: str, brief: str) -> str {
+    let value = lower("$role $brief")
+    let specialty = "Define your deliverable, verify it against the brief, and identify the next decision."
+    if value.contains("market") || value.contains("campaign") || value.contains("social") || value.contains("campani") {
+        specialty = "Define the audience and channel. Draft the campaign copy, success metric, launch sequence and a low-cost test. Do not publish or spend."
+    } else if value.contains("design") || value.contains("interface") || value.contains("ux") {
+        specialty = "Explain the user journey and layout. Supply specific interaction, accessibility, error state and handoff details."
+    } else if value.contains("research") || value.contains("analyst") || value.contains("cercet") {
+        specialty = "Use primary sources when available. Cite evidence, flag gaps and distinguish observations from estimates."
+    } else if value.contains("engineer") || value.contains("develop") || value.contains("cod") || value.contains("program") {
+        specialty = "Deliver a small, runnable change with regression tests. List affected files, failure cases and what you actually verified."
+    } else if value.contains("lead") || value.contains("manager") {
+        specialty = "Decompose goals, assign accountable owners, review evidence, coordinate handoffs and resolve blockers before reporting completion."
+    }
+    "As ${role.trim()}, own this responsibility: ${cut(brief.trim(), 2800)}\n\n$specialty\n\nAsk a teammate for missing expertise. Escalate decisions that need the owner. Report the outcome, evidence and remaining risks to the lead."
+}
+
+test "browser requires explicit exact hosts and both permissions" {
+    let db = agency_store()
+    let agent = db.agents[1].clone()
+    let url = "https://blood-lang.org/docs"
+    assert !allowed_page(db.settings, agent, url)
+    db.settings.browser = true
+    assert !allowed_page(db.settings, agent, url)
+    agent.browser = true
+    assert allowed_page(db.settings, agent, url)
+    assert !allowed_page(db.settings, agent, "https://blood-lang.org.example.org/")
+    assert !allowed_page(db.settings, agent, "https://blood-lang.org@127.0.0.1/")
+    assert !allowed_page(db.settings, agent, "http://127.0.0.1/")
+}
+
+test "separate projects cannot borrow a member or department" {
+    let db = agency_store()
+    let other = new_project(mut db, 10, "Other", "", "lead")
+    assert !room_create(mut db, other, 102, "Private").error.is_empty()
+    assert !agent_edit(mut db, Agent { id: 0, project: other, dept: 103, name: "Pat", role: "QA" }).error.is_empty()
+    assert valid_store(db)
+}

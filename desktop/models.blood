@@ -1,0 +1,109 @@
+namespace studio
+
+priv fn agent_model_label(model:str,effort:str) -> str {
+    let label=if model.is_empty() { "Default model" } else if model==agency.ASTRA { "Astra 6.3" } else { agency.compact(model,21) }
+    if !effort.is_empty() { label.push("  ·  $effort") }
+    move label
+}
+
+priv fn agent_models(s:State) -> Vec<str> {
+    let .Some(i)=agency.find_provider(s.db,s.form.provider) else { return [] }
+    let p=s.db.providers[i]
+    let options:Vec<str>=[]
+    if p.kind=="codex" {
+        for m in s.codex_models { options.push(m.id.clone()) }
+    } else if p.kind=="claude" {
+        options=["opus","sonnet","haiku","fable","claude-opus-5-6"]
+    } else {
+        for other in s.db.providers {
+            if other.kind==p.kind && other.endpoint==p.endpoint && !other.model.is_empty() && !options.contains(other.model) {
+                options.push(other.model.clone())
+            }
+        }
+    }
+    move options
+}
+
+priv fn agent_efforts(s:State) -> Vec<str> {
+    let .Some(i)=agency.find_provider(s.db,s.form.provider) else { return [] }
+    let p=s.db.providers[i]
+    let model=agency.provider_model(p,s.form.model)
+    if p.kind=="codex" {
+        if s.db.settings.astra_roles && model.is_empty() { model=agency.ASTRA }
+        for m in s.codex_models {
+            if m.id==model && !m.efforts.is_empty() { return m.efforts.clone() }
+        }
+    }
+    if p.kind=="claude" && agency.lower(model).contains("haiku") { return [] }
+    agency.effort_levels(p.kind)
+}
+
+priv fn check_effort(mut s:State) {
+    if !s.form.effort.is_empty() && !agent_efforts(s).contains(s.form.effort) { s.form.effort="" }
+}
+
+priv fn select_model(mut s:State,id:u64) {
+    let models=agent_models(s)
+    if id>models.len() { return }
+    s.form.model=if id==0 { "" } else { models[id-1].clone() }
+    check_effort(mut s)
+    s.form.menu=""
+}
+
+priv fn select_effort(mut s:State,id:u64) {
+    let choices=agent_efforts(s)
+    if id>choices.len() { return }
+    s.form.effort=if id==0 { "" } else { choices[id-1].clone() }
+    s.form.menu=""
+}
+
+priv fn model_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    let .Some(i)=agency.find_provider(s.db,f.provider) else { return }
+    let provider=s.db.providers[i]
+    let profile=s.db.settings.astra_roles && provider.kind=="codex"
+    let default_name=if !provider.model.is_empty() { "Default · ${agency.compact(provider.model,16)}" }
+        else if profile { "Auto · Astra 6.3" } else { "Provider default" }
+    let effective=agency.provider_model(provider,f.model)
+    let developer=f.id!=0 && s.db.projects[current_project(s)].developer==f.id
+    let auto=if profile && (effective.is_empty() || effective==agency.ASTRA) { "Auto · ${agency.role_effort(f.role,developer,f.skills)}" } else { "Provider default" }
+    v.row("inference",ui.Box {gap:13.0}) { mut v =>
+        v.col("model",ui.Box {gap:6.0}) { mut v =>
+            label(mut v,"label","Model",13.0,SUB,ui.FACE_MEDIUM)
+            subgroup(mut v,"select",if f.model.is_empty() { default_name.clone() } else { f.model.clone() },f.menu=="model",act("menu-model"))
+        }
+        v.col("effort",ui.Box {gap:6.0}) { mut v =>
+            label(mut v,"label","Reasoning effort",13.0,SUB,ui.FACE_MEDIUM)
+            subgroup(mut v,"select",if f.effort.is_empty() { auto.clone() } else { f.effort.clone() },f.menu=="effort",act("menu-effort"))
+        }
+    }
+    if f.menu=="model" {
+        v.col("models",ui.Box {gap:6.0}) { mut v =>
+            v.row("exact",ui.Box.row(9.0)) { mut v =>
+                input(mut v,"agent-model","Custom model ID",f.model)
+                button(mut v,"done","Done",act("menu-model"))
+            }
+            choice(mut v,"inherit",default_name,f.model.is_empty(),act("choose-model"))
+            let models=agent_models(s)
+            for j in 0..models.len() {
+                choice(mut v,"model-$j",agency.compact(models[j],50),f.model==models[j],act("choose-model",j+1))
+            }
+            if provider.kind=="codex" {
+                paragraph(mut v,"info",if models.is_empty() { "No local Codex list yet. Use the CLI default or enter an exact model ID." } else { "From your local Codex model list. Access depends on your account." },12.5,MUTE)
+            }
+        }
+    }
+    if f.menu=="effort" {
+        v.col("levels",ui.Box {gap:6.0}) { mut v =>
+            choice(mut v,"inherit",auto,f.effort.is_empty(),act("choose-effort"))
+            let options=agent_efforts(s)
+            for j in 0..options.len() {
+                choice(mut v,"effort-$j",options[j],f.effort==options[j],act("choose-effort",j+1))
+            }
+            let hint=if options.is_empty() { "This model uses its own effort setting." }
+                else if provider.kind=="local" || provider.kind=="custom" { "Choose a level only if the endpoint supports reasoning_effort." }
+                else { "Availability depends on the model. Higher effort can take longer and use more of your quota." }
+            paragraph(mut v,"hint",hint,12.5,MUTE)
+        }
+    }
+}

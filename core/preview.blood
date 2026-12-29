@@ -1,0 +1,179 @@
+namespace agency
+
+pub struct HtmlPreview {
+    pub web:bool=false
+    pub phase:str=""
+    pub markup:str=""
+    pub png:Vec<u8>=[]
+    pub error:str=""
+    pub width:u64=0
+    pub height:u64=0
+}
+
+// Build a static document from a small positive list. No source attributes,
+// event handlers, frames, metadata, form actions or script bodies survive.
+// Send only this projection to the bundled renderer with script execution
+// disabled and network resources blocked. Never navigate to the original.
+priv fn preview_css(raw:str) -> str {
+    let folded=lower(raw).replace(" ","").replace("\n","").replace("\r","").replace("\t","")
+    for token in ["url(","@import","image(","image-set(","src(","cross-fade(","element(","paint(","expression(","javascript:","file:","http:","https:","\\","/*","<","&"] {
+        if folded.contains(token) { return "" }
+    }
+    raw.clone()
+}
+
+priv fn preview_attrs(tag:str,start:u64) -> str {
+    let attrs=""
+    let i=start
+    while i<tag.len() {
+        while i<tag.len() && tag.byte(i)<=32 { i+=1 }
+        let name=i
+        while i<tag.len() && tag.byte(i)>32 && tag.byte(i)!='=' { i+=1 }
+        if name==i { break }
+        let key=lower(tag[name..i])
+        while i<tag.len() && tag.byte(i)<=32 { i+=1 }
+        if i>=tag.len() || tag.byte(i)!='=' { continue }
+        i+=1
+        while i<tag.len() && tag.byte(i)<=32 { i+=1 }
+        if i>=tag.len() { break }
+        let quote=tag.byte(i)
+        if quote!='"' && quote!=39 {
+            while i<tag.len() && tag.byte(i)>32 { i+=1 }
+            continue
+        }
+        i+=1
+        let begin=i
+        while i<tag.len() && tag.byte(i)!=quote { i+=1 }
+        if i==tag.len() { break }
+        let value=tag[begin..i].clone()
+        i+=1
+        if value.len()>2048 || value.contains("<") || value.contains("&") { continue }
+        if key=="style" { value=preview_css(value) }
+        else if key!="class" && key!="id" && key!="placeholder" && key!="value" && key!="title" { continue }
+        if !value.is_empty() { attrs.push(" $key=\"${value.replace("\"","&quot;")}\"") }
+    }
+    move attrs
+}
+
+priv fn skip_raw_tag(raw:str,from:u64,name:str) -> (u64,u64) {
+    let i=from
+    while i<raw.len() {
+        let .Ok(pos)=try std.text.find_from(raw,"</",i) else { break }
+        let .Ok(end)=try std.text.find_from(raw,">",pos+2) else { break }
+        if lower(raw[pos+2..end].trim())==name { return (pos,end+1) }
+        i=pos+2
+    }
+    (raw.len(),raw.len())
+}
+
+pub fn static_page(raw:str) -> str {
+    let allow:Vec<str>=["html","head","body","div","section","main","aside","article","nav","header","footer","h1","h2","h3","h4","h5","h6","ul","ol","li","pre","code","span","em","strong","label","table","tr","th","td","thead","tbody","br","hr","small","b","i","u","p","button","input","textarea","select","option","canvas","summary","details","blockquote","figure","figcaption","a"]
+    let doc="<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\"><style>body{overflow-wrap:anywhere}</style>"
+    let i:u64=0
+    while i<raw.len() && doc.len()<22800 {
+        let pos=std.text.find_from(raw,"<",i) ?? raw.len()
+        if pos>i { doc.push(cut(raw[i..pos].clone(),22800-doc.len())) }
+        if pos==raw.len() { break }
+        if pos+4<=raw.len() && raw.byte(pos+1)=='!' && raw.byte(pos+2)=='-' && raw.byte(pos+3)=='-' {
+            let .Ok(close)=try std.text.find_from(raw,"-->",pos+4) else { break }
+            i=close+3
+            continue
+        }
+        let .Ok(end)=try std.text.find_from(raw,">",pos+1) else { break }
+        i=end+1
+        let tag=raw[pos+1..end].trim()
+        if tag.is_empty() || tag.contains("<") { continue }
+        let closing=tag.starts_with("/")
+        let start:u64=if closing { 1 } else { 0 }
+        let n=start
+        while n<tag.len() && tag.byte(n)>32 && tag.byte(n)!='/' { n+=1 }
+        let name=lower(tag[start..n])
+        if !closing && (name=="style" || name=="script" || name=="title" || name=="iframe" || name=="noscript") {
+            let (stop,next)=skip_raw_tag(raw,i,name)
+            if name=="style" && stop-i<=15000 && doc.len()+stop-i<18500 {
+                let css=preview_css(raw[i..stop].clone())
+                if !css.is_empty() { doc.push("<style>$css</style>") }
+            }
+            i=next
+            continue
+        }
+        if !allow.contains(name) { continue }
+        if closing { doc.push("</$name>") }
+        else {
+            let attributes=preview_attrs(tag,n)
+            if attributes.len()<3000 { doc.push("<$name$attributes>") }
+            else { doc.push("<$name>") }
+        }
+    }
+    move doc
+}
+
+pub fn html_preview(raw:str) -> HtmlPreview {
+    HtmlPreview {phase:"start",markup:static_page(raw)}
+}
+
+pub fn rendering(page:HtmlPreview) -> bool {
+    page.phase=="start" || page.phase=="running" || page.phase=="image"
+}
+
+priv fn no_preview() -> HtmlPreview {
+    HtmlPreview {phase:"error",error:"Static preview unavailable. Choose Source to inspect the document."}
+}
+
+pub fn preview_poll(mut page:HtmlPreview,move jobs:Vec<Flight>,at:u64) -> Vec<Flight>
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let next=Vec.new_linear<Flight>()
+    if page.phase!="running" {
+        close_all(move jobs)
+        if page.phase=="start" {
+            if page.web {
+                let spec=web_command(page.markup)
+                let issue=begin_request(mut next,spec,0,0,at)
+                page=if issue.is_empty() { HtmlPreview {phase:"running",web:true} } else { HtmlPreview {phase:"error",error:move issue} }
+                return move next
+            }
+            let browser=locate("blood-browser")
+            if browser.is_empty() { page=no_preview();return move next }
+            let args:Vec<str>=["screenshot","--html",page.markup.clone(),"--no-js","--block","image,font,style,script,media","--proxy","http://127.0.0.1:1","--viewport","960x720","--dark"]
+            let spec=Launch {kind:"local preview",command:command(browser,program_dir(),move args,9)}
+            let issue=begin_request(mut next,spec,0,0,at)
+            if issue.is_empty() { page=HtmlPreview {phase:"running"} }
+            else { page=no_preview() }
+        }
+        return move next
+    }
+    for old in move jobs {
+        let job=move old
+        if at>=job.deadline || !advance(mut job).is_empty() {
+            let Flight {child,..}=move job
+            child.abort()
+            page=no_preview()
+            continue
+        }
+        if (job.child.try_wait() ?? .None).is_none() { next.push_linear(move job);continue }
+        for _read in 0..96u64 {
+            if (job.child.read_stdout_within(mut job.out,0) ?? 0)==0 || job.out.len()>3200000 { break }
+        }
+        let Flight {child,out,..}=move job
+        let .Ok(done)=try child.close() else { page=no_preview();continue }
+        if !(done.status is .Code(0)) || out.len()<12 || out.len()>3200000 {
+            if page.web {
+                let msg=out.into_str_lossy()
+                msg.push(done.stdout)
+                let receipt=std.json.decode<WebReceipt>(msg) ?? WebReceipt {summary:"Check your local browser and the project files."}
+                page=HtmlPreview {phase:"error",error:"Preview unavailable. ${cut(receipt.summary,300)}"}
+            } else { page=no_preview() }
+            continue
+        }
+        page=HtmlPreview {phase:"image",png:out.into_vec()}
+    }
+    move next
+}
+
+test "static HTML preview retains layout and removes executable and remote resources" {
+    let sample=r#"<body onload="run()"><style>body {color: red}</style><div class='card' style='height:40px'>Hi</div><script>bad()</script><iframe src='https://external'>no</iframe><img src="file:///secret"><a href='https://external'>Text</a><style>div{background:url(https://external)}</style><meta http-equiv='refresh' content='0;url=bad'></body>"#
+    let page=static_page(sample)
+    assert page.contains("color: red") && page.contains("class=\"card\"") && page.contains(">Hi</div>")
+    assert !page.contains("script") && !page.contains("onload") && !page.contains("external")
+    assert !page.contains("secret") && !page.contains("refresh") && !page.contains("iframe")
+}

@@ -1,0 +1,61 @@
+namespace agency
+
+pub const LOCAL_CHAT:str="http://127.0.0.1:11434/v1/chat/completions"
+
+// Keep any existing projects, model overrides and credentials out of quick setup.
+pub fn starter_available(db:Store) -> bool {
+    // Finishing the tour dismisses the welcome screen without configuring the team.
+    if !db.missions.is_empty() || !db.queue.is_empty() || !db.posts.is_empty() ||
+        db.projects.len()!=1 || db.rooms.len()!=1 || !db.notes.is_empty() { return false }
+    let starter=agency_store()
+    db.next_id==starter.next_id && db.settings.default_provider==starter.settings.default_provider &&
+        std.json.encode(db.agents)==std.json.encode(starter.agents) &&
+        std.json.encode(db.projects)==std.json.encode(starter.projects) && std.json.encode(db.rooms)==std.json.encode(starter.rooms) &&
+        std.json.encode(db.providers)==std.json.encode(starter.providers)
+}
+
+pub fn local_setup(mut db:Store,name:str,url:str,make_default:bool) -> Outcome {
+    let model=name.trim()
+    let endpoint=url.trim()
+    if !endpoint_ok(endpoint,true) { return problem("Use the full chat completions URL on 127.0.0.1 or localhost.") }
+    if model.is_empty() || !model_ok(model) || compact(model,130)!=model { return problem("Enter the exact model ID from your local server.") }
+    if db.groups.is_empty() { return problem("Create a group first.") }
+    let starter=starter_available(db)
+    let id=0u64
+    for p in db.providers {
+        if p.kind=="local" && p.enabled && p.endpoint==endpoint && p.model==model && p.key_env.is_empty() { id=p.id }
+    }
+    if id==0 {
+        let result=provider_edit(mut db,Provider {id:if starter { 3 } else { 0 },name:"Local · $model",kind:"local",endpoint,model})
+        if !result.error.is_empty() { return result }
+        id=result.id
+    }
+    let project=100u64
+    if !starter {
+        let group=db.groups[0].id
+        let next=db.next_id
+        project=new_project(mut db,group,"Local studio $next","","mixed")
+    }
+    let out=assign_team(mut db,project,id)
+    if out.error.is_empty() {
+        if make_default { db.settings.default_provider=id }
+        db.settings.welcome_pending=false
+    }
+    out
+}
+
+test "quick setup is loopback only, no credentials or calls, no rerouting after first use" {
+    let db=agency_store()
+    db.settings.welcome_pending=true
+    assert local_setup(mut db,"my-model","https://example.org/v1/chat/completions",true).id==0
+    assert local_setup(mut db,"my-model","http://localhost@elsewhere.com/api",true).id==0
+    assert starter_available(db)
+    assert local_setup(mut db,"my-model",LOCAL_CHAT,true).id==100
+    assert db.settings.default_provider==3 && !db.settings.welcome_pending && db.missions.is_empty()
+    for a in db.agents { assert a.provider==3 && a.model.is_empty() }
+    assert db.providers[2].model=="my-model" && db.providers[2].key_env.is_empty()
+    let next=local_setup(mut db,"other",LOCAL_CHAT,false)
+    assert next.id>100 && db.agents[0].provider==3 && db.providers[2].model=="my-model"
+    assert db.agents[5].provider!=3 && db.settings.default_provider==3
+    assert valid_store(db)
+}

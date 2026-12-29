@@ -1,0 +1,222 @@
+namespace agency
+
+// Local-only adapter. It receives a language and a file or an explicit mic
+// request, never workspace contents, provider credentials or a network URL.
+pub struct Voice {
+    pub phase:str=""
+    pub language:str="auto"
+    pub turbo:bool=false
+    pub cpu_only:bool=false
+    pub accelerated:bool=false
+    pub device:str=""
+    pub path:str=""
+    pub partial:str=""
+    pub transcript:str=""
+    pub error:str=""
+    pub started:u64=0
+    pub level:u64=0
+}
+
+pub fn voice_language_valid(language:str) -> bool {
+    language=="auto" || language=="ro" || language=="en"
+}
+
+pub fn voice_dir() -> str needs {std.sys.Fs,std.sys.Env} {
+    let override=std.sys.Env.var("BLOOD_AGENCY_VOICE_DIR") ?? ""
+    if !override.is_empty() {
+        if std.path.is_abs_in(std.path.host_flavor(),override) { return move override }
+        return ""
+    }
+    let dir=program_dir()
+    if dir.is_empty() { return "" }
+    std.path.join(dir,"voice")
+}
+
+pub fn voice_ready() -> bool needs {std.sys.Fs,std.sys.Env} {
+    let dir=voice_dir()
+    let binary=voice_binary(false)
+    !dir.is_empty() && (std.sys.Fs.exists(std.path.join(dir,binary)) ?? false) &&
+        (std.sys.Fs.exists(std.path.join(dir,"ggml-small-q5_1.bin")) ?? false)
+}
+
+priv fn voice_binary(gpu:bool) -> str {
+    if std.os.target() is .Windows { if gpu { "agency-voice-vulkan.exe" } else { "agency-voice.exe" } }
+    else if gpu { "agency-voice-vulkan" } else { "agency-voice" }
+}
+
+// Bundling a helper is not proof of a working driver. A GPU worker must
+// initialize a real hardware backend before opening the microphone.
+pub fn voice_gpu_ready() -> bool needs {std.sys.Fs,std.sys.Env} {
+    let dir=voice_dir()
+    !dir.is_empty() && (std.sys.Fs.exists(std.path.join(dir,voice_binary(true))) ?? false)
+}
+
+pub fn voice_busy(v:Voice) -> bool {
+    v.phase=="start" || v.phase=="opening" || v.phase=="listening" || v.phase=="finish" || v.phase=="thinking"
+}
+
+pub fn voice_turbo() -> bool needs {std.sys.Fs,std.sys.Env} {
+    let dir=voice_dir()
+    !dir.is_empty() && (std.sys.Fs.exists(std.path.join(dir,"ggml-large-v3-turbo-q5_0.bin")) ?? false)
+}
+
+priv fn voice_request(v:Voice) -> Launch needs {std.sys.Env,std.sys.Fs} {
+    if !voice_ready() { return blocked("Local voice files are missing. Install the desktop voice folder or set BLOOD_AGENCY_VOICE_DIR.") }
+    if !voice_language_valid(v.language) { return blocked("Choose Auto, Romanian or English.") }
+    let cwd=voice_dir()
+    let program=std.path.join(cwd,voice_binary(v.accelerated))
+    let args:Vec<str>=[v.language.clone()]
+    if v.path.is_empty() { args.push("--listen") }
+    else {
+        let local=std.path.resolve(v.path) ?? ""
+        if local.is_empty() || !(std.sys.Fs.exists(local) ?? false) { return blocked("Choose a local WAV, MP3 or FLAC file.") }
+        args.push("--file")
+        args.push(move local)
+    }
+    if v.turbo {
+        if !voice_turbo() { return blocked("Whisper Turbo is not installed. Choose Small or install the optional model.") }
+        args.push("--turbo")
+    }
+    Launch {command:command(program,cwd,move args,if v.turbo { 900 } else { 360 }),kind:"offline dictation"}
+}
+
+priv fn voice_error(status:u64) -> str {
+    match status {
+        3=>"Microphone unavailable. Check your input device and microphone permissions."
+        4=>"Recording cancelled."
+        5=>"Choose a readable WAV, MP3 or FLAC file."
+        6=>"The recording is longer than two minutes. Choose a shorter clip."
+        7=>"No speech detected. Check the input level and try again."
+        8=>"Could not load the local Whisper model. Check the voice folder."
+        _=>"Local transcription failed. Check the audio file and the installed voice components."
+    }
+}
+
+priv fn voice_output(raw:str) -> str {
+    for line in raw.split("\n") { if line.starts_with("OK ") { return line[3..line.len()].trim() } }
+    ""
+}
+
+priv fn transcribe_once(path:str,language:str,turbo:bool,gpu:bool) -> Voice needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let spec=voice_request(Voice {path:path.clone(),language:language.clone(),turbo:turbo,accelerated:gpu})
+    if !spec.error.is_empty() { return Voice {error:spec.error.clone()} }
+    let .Ok(result)=try execute(spec) else { return Voice {phase:"failed",error:"Could not start the local voice engine."} }
+    let status:u64=match result.status { .Code(n)=>n.to_u64(), _=>255 }
+    if status!=0 { return Voice {phase:if status>=3 && status<=7 { "" } else { "failed" },error:voice_error(status)} }
+    let transcript=voice_output(result.stdout)
+    if transcript.is_empty() { return Voice {error:voice_error(7)} }
+    Voice {phase:"ready",transcript:move transcript,accelerated:gpu}
+}
+
+@derive(Copy)
+pub enum VoiceDevice { Auto, Cpu }
+
+pub fn transcribe(path:str, language:str, turbo:bool=false,device:VoiceDevice=.Auto) -> Voice needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    if path.is_empty() { return Voice {error:"Choose an audio file."} }
+    if device is .Auto && voice_gpu_ready() {
+        let first=transcribe_once(path,language,turbo,true)
+        if first.phase!="failed" { return move first }
+    }
+    transcribe_once(path,language,turbo,false)
+}
+
+priv fn voice_fail(mut v:Voice, error:str) {
+    v.phase=""
+    v.level=0
+    v.partial=""
+    v.transcript=""
+    v.error=error.clone()
+}
+
+// Only retry before READY or for an explicit file import. A mid-dictation
+// crash must never reopen the microphone or submit the previous preview.
+priv fn voice_failure(mut v:Voice,at:u64,error:str) {
+    let retry=v.accelerated && (!v.path.is_empty() || v.phase=="opening" || v.phase=="start")
+    voice_fail(mut v,error)
+    if retry {
+        v.cpu_only=true
+        v.accelerated=false
+        v.device=""
+        v.started=at
+        v.error=""
+        v.phase="start"
+    }
+}
+
+// Never decode a partial UTF-8 sequence or replay an earlier hypothesis.
+// Each PARTIAL replaces the previous preview, and only OK can become a draft.
+priv fn voice_lines(mut v:Voice,mut pending:std.bytes.Bytes,at:u64) {
+    let end=pending.len()
+    while end>0 && pending.view_of()[end-1]!=10 { end-=1 }
+    if end==0 { return }
+    let complete=std.text.from_utf8_slice(pending.view_of()[0..end]) ?? ""
+    let rest=std.bytes.Bytes.new()
+    rest.push_bytes(pending.view_of()[end..pending.len()])
+    pending=move rest
+    for part in complete.split("\n") {
+        let line=part.trim()
+        if line=="READY" && v.phase=="opening" { v.phase="listening";v.started=at }
+        if line=="DEVICE CPU" { v.accelerated=false;v.device="" }
+        if line.starts_with("DEVICE GPU ") && v.accelerated { v.device=compact(line[11..line.len()],80) }
+        if line=="THINK" { v.phase="thinking" }
+        if line.starts_with("LEVEL ") { v.level=std.num.min<u64>(100,number(line[6..line.len()])) }
+        if line.starts_with("PARTIAL ") && v.phase=="listening" {
+            v.partial=line[8..line.len()].trim()
+        }
+        if line.starts_with("OK ") { v.transcript=line[3..line.len()].trim() }
+    }
+}
+
+// The GUI owns one optional process. Cancelling, quitting or leaving the
+// chat discards it. No WAV is written and no partial result is sent.
+pub fn voice_poll(mut v:Voice, move jobs:Vec<Flight>, at:u64) -> Vec<Flight>
+    needs {std.sys.Env,std.sys.Fs,std.sys.Process} {
+    let next=Vec.new_linear<Flight>()
+    if !voice_busy(v) || v.phase=="start" {
+        close_all(move jobs)
+        if v.phase=="start" {
+            v.accelerated=!v.cpu_only && voice_gpu_ready()
+            let spec=voice_request(v)
+            if !spec.error.is_empty() { voice_fail(mut v,spec.error);return move next }
+            let problem=begin_request(mut next,spec,0,0,at)
+            if !problem.is_empty() { voice_failure(mut v,at,problem) }
+            else { v.phase=if v.path.is_empty() { "opening" } else { "thinking" } }
+        }
+        return move next
+    }
+    for old in move jobs {
+        let job=move old
+        if at>job.deadline || (v.phase=="opening" && at>v.started+15000) {
+            let Flight {child,..}=move job
+            child.abort()
+            voice_failure(mut v,at,"The local voice engine timed out. Check your microphone and try again.")
+            continue
+        }
+        if v.phase=="finish" && !job.closed {
+            if (job.child.write_some("T") ?? 0)>0 {
+                job.child.close_stdin()
+                job.closed=true
+                v.phase="thinking"
+            }
+        }
+        let n=job.child.read_stdout_within(mut job.out,0) ?? 0
+        let _=job.child.read_stderr_within(mut job.err,0) ?? 0
+        if n>0 { voice_lines(mut v,mut job.out,at) }
+        if (job.child.try_wait() ?? .None).is_none() { next.push_linear(move job); continue }
+        let Flight {child,out,..}=move job
+        let .Ok(done)=try child.close() else { voice_failure(mut v,at,"The voice engine closed unexpectedly."); continue }
+        let status:u64=match done.status { .Code(code)=>code.to_u64(), _=>255 }
+        let raw=out.into_str_lossy()
+        raw.push(done.stdout)
+        if status!=0 {
+            if (status>=3 && status<=7) || raw.contains("READY") { voice_fail(mut v,voice_error(status)) }
+            else { voice_failure(mut v,at,voice_error(status)) }
+            continue
+        }
+        if v.transcript.is_empty() { v.transcript=voice_output(raw) }
+        v.partial=""
+        if v.transcript.is_empty() { voice_fail(mut v,voice_error(7)) }
+        else { v.phase="ready";v.level=0 }
+    }
+    move next
+}

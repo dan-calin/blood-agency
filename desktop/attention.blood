@@ -1,0 +1,63 @@
+namespace studio
+
+// Updates from another team should never move the transcript being read.
+priv fn track_room(mut s:State) -> bool {
+    let follow=s.seen_room!=s.room
+    if !follow && s.seen_posts==s.db.posts.len() { return false }
+    if !follow && s.seen_posts<s.db.posts.len() {
+        for i in s.seen_posts..s.db.posts.len() {
+            if s.db.posts[i].room==s.room { follow=true;break }
+        }
+    }
+    s.seen_room=s.room
+    s.seen_posts=s.db.posts.len()
+    if follow { s.viewed.insert(s.room,s.db.next_id) }
+    follow
+}
+
+priv const PAUSED:u64=1
+priv const NEW_RESULT:u64=2
+priv const WORKING:u64=3
+priv const NEEDS_REPLY:u64=4
+
+priv fn mark(mut states:Map<u64,u64>, id:u64, level:u64) {
+    if level>(states.lookup(id) ?? 0) { states.insert(id,level) }
+}
+
+// IDs are unique across rooms, projects and groups. Roll up the most urgent state.
+// Decisions and work survive a restart. "New" only reflects the current window.
+priv fn activity_by_id(s:State) -> Map<u64,u64> {
+    let levels:Map<u64,u64>=[]
+    for m in s.db.missions {
+        if m.status=="active" { mark(mut levels,m.room,WORKING) }
+        if m.status=="paused" { mark(mut levels,m.room,PAUSED) }
+        if m.status=="waiting" { mark(mut levels,m.room,NEEDS_REPLY) }
+    }
+    for q in s.db.inbox {
+        if !q.resolved { mark(mut levels,agency.task_room(s.db,q.task),NEEDS_REPLY) }
+    }
+    for j in 0..s.db.posts.len() {
+        let p=s.db.posts[s.db.posts.len()-1-j]
+        if p.id<s.first_new { break }
+        if p.kind!="result" || (s.page=="chat" && p.room==s.room && s.form.page.is_empty()) { continue }
+        if p.id>=(s.viewed.lookup(p.room) ?? s.first_new) { mark(mut levels,p.room,NEW_RESULT) }
+    }
+    for r in s.db.rooms {
+        let level=levels.lookup(r.id) ?? 0
+        if !r.archived && level>0 { mark(mut levels,r.project,level) }
+    }
+    for p in s.db.projects {
+        let level=levels.lookup(p.id) ?? 0
+        if !p.archived && level>0 { mark(mut levels,p.group,level) }
+    }
+    move levels
+}
+
+priv fn status_mark(mut v:ui.View<Msg>,level:u64) {
+    if level==0 { return }
+    v.space()
+    if level==NEEDS_REPLY { badge(mut v,"mark","Reply",ROSE,PINK_BG) }
+    else if level==WORKING { badge(mut v,"mark","Live",GREEN,0x1a332a) }
+    else if level==PAUSED { badge(mut v,"mark","Paused",AMBER) }
+    else { badge(mut v,"mark","New",TEXT,0x393941) }
+}

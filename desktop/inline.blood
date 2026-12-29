@@ -1,0 +1,152 @@
+namespace studio
+
+// Inline controls can only select IDs already resolved for this post. A model
+// cannot use a Markdown destination to open an arbitrary file or launch a URL.
+priv struct TextLinks {
+    width:f32=0.0
+    task:u64=0
+    names:Map<str,u64>=[]
+}
+
+priv fn chat_links(s:State,ids:Vec<u64>,task:u64,width:f32) -> TextLinks {
+    let rail=if s.db.settings.sidebar_hidden { 0.0 } else if width<1030.0 { 216.0 } else { 238.0 }
+    let panel=if s.side.task!=0 && !narrow_inspector(s,width) { std.num.min<f32>(650.0,0.36*width)+1.0 }
+        else if s.side.task==0 && s.show_team && width>=1090.0 { 253.0 } else { 0.0 }
+    // Rail divider, transcript padding, avatar, gap and room for a scrollbar.
+    let links=TextLinks {width:width-rail-panel-117.0,task}
+    for id in ids {
+        let .Some(i)=agency.find_artifact(s.db,id) else { continue }
+        let f=s.db.artifacts[i]
+        if agency.task_room(s.db,f.task)!=s.room { continue }
+        let key=agency.lower(f.name)
+        if links.names.lookup(key).is_some() { links.names.insert(key,0) }
+        else { links.names.insert(key,id) }
+    }
+    move links
+}
+
+priv struct Span {
+    value:str
+    face:u8=0
+    key:str=""
+    id:u64=0
+    space:bool=false
+    line:u64=0
+}
+
+priv fn target_id(links:TextLinks,target:str) -> u64 {
+    let path=agency.lower(target.replace("\\","/"))
+    if path.contains("://") { return 0 }
+    let parts=path.split("/")
+    links.names.lookup(parts[parts.len()-1]) ?? 0
+}
+
+priv fn push_token(mut out:Vec<Span>,value:str,face:u8,space:bool,links:TextLinks) {
+    if value.is_empty() { return }
+    let n=value.len()
+    while n>0 && (value.byte(n-1)=='.' || value.byte(n-1)==',' || value.byte(n-1)==')' || value.byte(n-1)==':' || value.byte(n-1)=='!') { n-=1 }
+    let core=value[0..n]
+    let file=if !links.names.is_empty() && core.contains(".") { links.names.lookup(agency.lower(core)) ?? 0 } else { 0 }
+    let task=links.task!=0 && core=="#${links.task}"
+    if file==0 && !task { out.push(Span {value:value.clone(),face,space});return }
+    out.push(Span {value:core.clone(),face:ui.FACE_SEMIBOLD,key:if task { "inspect-task" } else { "inspect-file" },id:if task { links.task } else { file },space})
+    if n<value.len() { out.push(Span {value:value[n..value.len()].clone()}) }
+}
+
+priv fn inline_tokens(line:str,links:TextLinks) -> Vec<Span> {
+    let out:Vec<Span>=[]
+    let i:u64=0
+    let space=false
+    let face:u8=0
+    while i<line.len() {
+        if out.len()>128 { return [] }
+        let c=line.byte(i)
+        if c<=32 { space=true;i+=1;continue }
+        if c=='*' && i+1<line.len() && line.byte(i+1)=='*' {
+            face=if face==ui.FACE_SEMIBOLD { 0 } else { ui.FACE_SEMIBOLD }
+            i+=2
+            continue
+        }
+        if c=='`' && (try std.text.find_from(line,"`",i+1)) is .Ok(end) {
+            push_token(mut out,line[i+1..end].clone(),ui.FACE_MONO,space,links)
+            i=end+1;space=false;continue
+        }
+        if c=='[' && (try std.text.find_from(line,"](",i+1)) is .Ok(mid) &&
+            (try std.text.find_from(line,")",mid+2)) is .Ok(end) {
+            let dest=line[mid+2..end]
+            let id=target_id(links,dest)
+            let label=markdown_inline(line[i+1..mid].clone())
+            if id!=0 && !label.is_empty() {
+                out.push(Span {value:move label,face:ui.FACE_SEMIBOLD,key:"inspect-file",id,space})
+            } else {
+                out.push(Span {value:move label,face,space})
+                if dest.starts_with("https://") || dest.starts_with("http://") { out.push(Span {value:"($dest)",space:true}) }
+            }
+            i=end+1;space=false;continue
+        }
+        let start=i
+        i+=1
+        while i<line.len() {
+            let b=line.byte(i)
+            if b<=32 || b=='[' || b=='`' || (b=='*' && i+1<line.len() && line.byte(i+1)=='*') { break }
+            i+=1
+        }
+        push_token(mut out,line[start..i].clone(),face,space,links)
+        space=false
+    }
+    move out
+}
+
+priv fn inline_text(mut v:ui.View<Msg>,line:str,size:f32,ink:u32,links:TextLinks) -> bool {
+    if links.width<180.0 || line.len()>1300 { return false }
+    if !line.contains("**") && !line.contains("`") && !line.contains("](") &&
+        (links.task==0 || !line.contains("#")) && (links.names.is_empty() || !line.contains(".")) { return false }
+    let words=inline_tokens(line,links)
+    let styled=false
+    for w in words { if w.face!=0 { styled=true;break } }
+    if !styled { return false }
+    let space=v.measure_text(" ",ui.Font.sized(size,0))
+    let parts:Vec<Span>=[]
+    let row:u64=0
+    let used:f32=0.0
+    for word in words {
+        let width=v.measure_text(word.value,ui.Font.sized(size,word.face))
+        if width>links.width { return false }
+        let gap=if word.space && used>0.0 { space } else { 0.0 }
+        if used>0.0 && used+gap+width>links.width { row+=1;used=0.0;gap=0.0 }
+        used+=gap+width
+        if !parts.is_empty() {
+            let prev=parts.len()-1
+            if parts[prev].line==row && parts[prev].face==word.face && parts[prev].key==word.key && parts[prev].id==word.id {
+                if gap>0.0 { parts[prev].value.push(" ") }
+                parts[prev].value.push(word.value)
+                continue
+            }
+        }
+        parts.push(Span {value:word.value.clone(),face:word.face,key:word.key.clone(),id:word.id,space:gap>0.0,line:row})
+    }
+    v.col("inline",ui.Box {}) { mut v =>
+        let pos:u64=0
+        for i in 0..row+1 {
+            let start=pos
+            while pos<parts.len() && parts[pos].line==i { pos+=1 }
+            v.row("line-$i",ui.Box {h:.Fixed(size*1.48),align:.Center}) { mut v =>
+                for j in start..pos {
+                    let part=parts[j]
+                    if part.space { v.spacer("space-$j",.Fixed(space),.Fixed(1.0)) }
+                    if part.id!=0 {
+                        label(mut v,"link-$j",part.value,size,LINK,part.face)
+                        v.on_click(act(part.key,part.id))
+                        v.describe_click_label(if part.key=="inspect-file" { "Preview ${part.value}" } else { "Open task ${part.value}" })
+                    } else if part.face==ui.FACE_MONO {
+                        let bg=panel(mut v,SOFT,4.0)
+                        v.row("code-$j",ui.Box {w:.Hug,style:bg,align:.Center}) { mut v =>
+                            label(mut v,"text",part.value,size-0.5,TEXT,part.face)
+                        }
+                    } else { label(mut v,"part-$j",part.value,size,if part.face==0 { ink } else { TEXT },part.face) }
+                }
+            }
+        }
+    }
+    true
+}

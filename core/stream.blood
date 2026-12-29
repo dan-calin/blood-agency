@@ -1,0 +1,91 @@
+namespace agency
+
+// Large files stay out of the editor's state. Hold only their local source
+// until Send, checking a streaming digest again before atomic publication.
+priv const BLOCK:u64=1048576
+
+priv fn regular_size(path:str) -> Option<u64> needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.stat(path) else { return .None }
+    if !(st.kind is .File) { return .None }
+    .Some(st.len)
+}
+
+priv fn block_read(fd:std.os.Fd,at:u64,size:u64,mut chunk:std.bytes.Bytes) -> bool needs {std.sys.Fs} {
+    chunk.clear()
+    while chunk.len()<size {
+        let .Ok(n)=try std.sys.Fs.read_at(fd,at+chunk.len(),size-chunk.len(),mut chunk) else { return false }
+        if n==0 { return false }
+    }
+    chunk.len()==size
+}
+
+priv fn stream_hash(path:str,size:u64,mut sample:std.bytes.Bytes,start:u64,length:u64) -> str needs {std.sys.Fs} {
+    let first:u64=0
+    scan_file(path,size,mut sample,start,length,"",mut first)
+}
+
+// Search for an exact sequence across block boundaries. Overlap only the
+// bytes needed by the search. Each original byte enters the digest once.
+priv fn scan_file(path:str,size:u64,mut sample:std.bytes.Bytes,start:u64,length:u64,search:str,mut first:u64) -> str needs {std.sys.Fs} {
+    let .Ok(fd)=try std.sys.Fs.open(path,.ReadNonBlock) else { return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st)=try std.sys.Fs.stat_fd(fd) else { return "" }
+    if !(st.kind is .File) || st.len!=size || size>MAX_FILE || start>size || length>size-start { return "" }
+    let digest=std.crypto.Sha256.new()
+    let chunk=std.bytes.Bytes.with_capacity(BLOCK)
+    let at:u64=0
+    let needle=std.bytes.of_str(search)
+    first=if needle.is_empty() { start } else { size }
+    while at<size {
+        let n=std.num.min<u64>(BLOCK,size-at)
+        let looking=first==size && !needle.is_empty() && at+n>start
+        let extra=if looking { std.num.min<u64>(size-at-n,needle.len()-1) } else { 0 }
+        if !block_read(fd,at,n+extra,mut chunk) { return "" }
+        digest.update(chunk.view_of()[0..n])
+        if looking {
+            let pos=std.bytes.find(chunk.view_of(),std.num.max<u64>(at,start)-at,n+extra,needle)
+            if pos<n { first=at+pos }
+        }
+        let left=std.num.max<u64>(at,first)
+        let right=std.num.min<u64>(at+n,first+length)
+        if left<right { sample.push_bytes(chunk.view_of()[left-at..right-at]) }
+        at+=n
+    }
+    if (std.sys.Fs.size(fd) ?? 0)!=size { return "" }
+    std.enc.hex_32(digest.finish())
+}
+
+priv fn snapshot_chunks(src:std.os.Fd,dst:std.sys.AtomicFile,file:Attachment) -> bool needs {std.sys.Fs} {
+    let .Ok(st)=try std.sys.Fs.stat_fd(src) else { return false }
+    if !(st.kind is .File) || st.len!=file.size { return false }
+    let digest=std.crypto.Sha256.new()
+    let chunk=std.bytes.Bytes.with_capacity(BLOCK)
+    let at:u64=0
+    while at<file.size {
+        let n=std.num.min<u64>(BLOCK,file.size-at)
+        if !block_read(src,at,n,mut chunk) { return false }
+        digest.update(chunk.view_of())
+        if (try dst.write_all(chunk.view_of())).is_err() { return false }
+        at+=n
+    }
+    (std.sys.Fs.size(src) ?? 0)==file.size && std.enc.hex_32(digest.finish())==file.digest
+}
+
+priv fn snapshot_large(item:Picked,path:str) -> bool needs {std.sys.Fs} {
+    let .Ok(src)=try std.sys.Fs.open(item.source,.ReadNonBlock) else { return false }
+    defer std.sys.Fs.close_quiet(move src)
+    let .Ok(dst)=try std.sys.AtomicFile.create(path,384u32) else { return false }
+    if !snapshot_chunks(src,dst,item.file) {
+        dst.abort()
+        return false
+    }
+    (try dst.commit()).is_ok()
+}
+
+priv fn attachment_range(home:str,file:Attachment,start:u64,count:u64) -> Vec<u8> needs {std.sys.Fs} {
+    let path=attachment_path(home,file)
+    if path.is_empty() || start>file.size { return [] }
+    let data=std.bytes.Bytes.new()
+    if stream_hash(path,file.size,mut data,start,std.num.min<u64>(file.size-start,count))!=file.digest { return [] }
+    data.into_vec()
+}

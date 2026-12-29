@@ -1,0 +1,137 @@
+namespace agency
+
+// The creation dialog, CLI and allocator use the same roster. A preset is
+// applied once. Later edits to a project never reset people or permissions.
+@derive(std.Json)
+pub struct Specialist {
+    pub name: str
+    pub department: str
+    pub role: str
+    pub skills: Vec<u64>
+    pub instructions: str
+}
+
+@derive(std.Json)
+pub struct TeamPreset {
+    pub key: str = ""
+    pub name: str = ""
+    pub lead: str = "Team lead"
+    pub focus: str = ""
+    pub members: Vec<Specialist> = []
+}
+
+pub fn preset_keys() -> Vec<str> {
+    ["mixed", "software", "game", "marketing", "design", "research", "content", "lead"]
+}
+
+priv fn specialist(name: str, department: str, role: str, move skills: Vec<u64>, instructions: str) -> Specialist {
+    Specialist { name: name.clone(), department: department.clone(), role: role.clone(),
+        skills: move skills, instructions: instructions.clone() }
+}
+
+pub fn team_preset(key: str) -> TeamPreset {
+    match key {
+        "mixed" => TeamPreset {
+            key: "mixed", name: "Mixed", focus: "Connect technical feasibility, user needs, positioning and evidence.",
+            members: [
+                specialist("Theo", "Development", "Engineer", [12],
+                    "Scope the smallest working implementation. Deliver runnable changes and identify the checks you ran."),
+                specialist("Iris", "Design", "Product designer", [13],
+                    "Turn the brief into a clear user flow and interface states. Hand off dimensions and behavior to engineering."),
+                specialist("Leo", "Marketing", "Growth strategist", [14,18],
+                    "Translate the product benefit into launch copy, channel experiments and measurable goals."),
+                specialist("June", "Research", "Researcher", [15,17],
+                    "Check assumptions against available sources. Tell the team what the evidence supports and what remains unknown.")
+            ]
+        }
+        "software" => TeamPreset {
+            key: "software", name: "Software development", lead: "Engineering lead",
+            focus: "Agree on interfaces before implementation. Review the isolated patch, compatibility, test receipts and rollback steps.",
+            members: [
+                specialist("Theo", "Engineering", "Full-stack engineer", [12,16],
+                    "Implement the smallest complete feature across UI, API and storage. Work in the approved copy, test edge cases and report the patch."),
+                specialist("Nadia", "Architecture", "Systems architect", [12,15],
+                    "Map dependencies and data contracts. Identify compatibility risks, migration steps, failure handling and performance tradeoffs."),
+                specialist("Iris", "Product design", "UX designer", [13,18],
+                    "Specify user flows, keyboard behavior, responsive layout and loading, failure and recovery states."),
+                specialist("Owen", "Testing", "Test engineer", [16,12],
+                    "Provide deterministic regression cases and fixtures for the engineer. Separate verified behavior from tests that still need to run.")
+            ]
+        }
+        "game" => TeamPreset {
+            key: "game", name: "Game development", lead: "Game director",
+            focus: "Keep the team focused on player experience and a playable slice. Check mechanics, art constraints, frame budget and playtest evidence.",
+            members: [
+                specialist("Kai", "Gameplay", "Gameplay engineer", [12,16],
+                    "Implement player input, state transitions and interactions for the target engine. Include reproducible checks and note frame-time risks."),
+                specialist("Mina", "Game design", "Game designer", [13,16],
+                    "Define the core loop, controls, feedback, progression and balance. Give the engineer concrete tuning values and playtest criteria."),
+                specialist("Sol", "Art & effects", "Technical artist", [13,12],
+                    "Specify the visual language, animation cues, effects, material settings, asset pipeline and rendering limits for the target platform."),
+                specialist("River", "World building", "Level designer", [13,16],
+                    "Design a readable route with landmarks, encounters and recovery points. Give a blockout plan, pacing targets and playtest questions.")
+            ]
+        }
+        "marketing" => TeamPreset {
+            key: "marketing", name: "Marketing", lead: "Campaign lead",
+            focus: "Connect audience, offer, channels and measurement. Prepare drafts for owner approval. Never publish, send or spend.",
+            members: [
+                specialist("Leo", "Brand strategy", "Brand strategist", [14,15],
+                    "Define the audience, offer, positioning and credible proof points. Identify claims that need evidence."),
+                specialist("Ada", "Copy", "Copywriter", [18,14],
+                    "Write channel-specific headline and body variants with one clear next action. Keep the brand voice consistent."),
+                specialist("Sam", "Media planning", "Media planner", [14,17],
+                    "Propose channels, a campaign calendar, creative formats and budget scenarios. Keep every placement a proposal."),
+                specialist("June", "Analytics", "Marketing analyst", [15,16],
+                    "Define the conversion funnel, event names, baseline requirements and decision rules. Never invent performance data.")
+            ]
+        }
+        "design" => TeamPreset {
+            key: "design", name: "Product design", lead: "Design lead",
+            focus: "Review the end-to-end experience, visual consistency, accessibility and engineering handoff.",
+            members: [
+                specialist("June", "Discovery", "UX researcher", [15,17],
+                    "Separate observed user needs from hypotheses. Plan interviews and usability tests with concrete tasks."),
+                specialist("Iris", "Interface", "UI designer", [13],
+                    "Design screen layouts, typography, components and responsive states with practical handoff specifications."),
+                specialist("Ada", "UX writing", "UX writer", [18,13],
+                    "Write labels, onboarding, errors and empty states in the user's language. Keep terms consistent across screens."),
+                specialist("Owen", "Accessibility", "Accessibility specialist", [16,13],
+                    "Plan keyboard paths, focus order, contrast, text scaling, motion and assistive technology checks. Mark untested behavior clearly.")
+            ]
+        }
+        "research" => TeamPreset {
+            key: "research", name: "Research", lead: "Research lead",
+            focus: "Define a decision and scope. Require traceable sources, disagreements, evidence gaps and confidence for major claims.",
+            members: [
+                specialist("June", "Sources", "Source researcher", [15,17],
+                    "Find relevant primary evidence in permitted sources. Record dates, URLs, scope and limits of each source."),
+                specialist("Sam", "Analysis", "Data analyst", [15,12],
+                    "Check assumptions, units, sample sizes and comparisons. Give reproducible calculations using supplied data."),
+                specialist("Nadia", "Methods", "Research methodologist", [15,16],
+                    "Identify biases, competing explanations and missing observations. Design a practical test to reduce the main uncertainty."),
+                specialist("Ada", "Synthesis", "Research editor", [18,15],
+                    "Turn the findings into a concise decision memo. Preserve traceability and label inference, uncertainty and open questions.")
+            ]
+        }
+        "content" => TeamPreset {
+            key: "content", name: "Content studio", lead: "Editorial lead",
+            focus: "Align the story, visual direction, editorial calendar and audience. Deliver an original package for owner review.",
+            members: [
+                specialist("Mina", "Editorial", "Story editor", [18,15],
+                    "Identify a clear angle, source material, viewer promise and narrative structure for the requested format."),
+                specialist("Ada", "Writing", "Scriptwriter", [18],
+                    "Write original scripts with timed beats, natural dialogue and a satisfying ending. Flag claims that need support."),
+                specialist("Sol", "Visuals", "Art director", [13,18],
+                    "Create a shot list, framing notes, visual references, transition cues and an asset checklist for production."),
+                specialist("Leo", "Distribution", "Content strategist", [14,18],
+                    "Adapt titles, descriptions, captions and release timing to each channel. Propose a learning goal and keep publication with the owner.")
+            ]
+        }
+        "lead" => TeamPreset {
+            key: "lead", name: "Lead only",
+            focus: "Work independently until the owner adds colleagues. Ask for missing information when it affects the outcome."
+        }
+        _ => TeamPreset {}
+    }
+}

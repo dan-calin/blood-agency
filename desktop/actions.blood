@@ -1,0 +1,853 @@
+namespace studio
+
+priv fn selected(ids: Vec<u64>, id: u64) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+priv fn toggle_id(mut ids: Vec<u64>, id: u64) {
+    if !selected(ids, id) { ids.push(id); return }
+    let left: Vec<u64> = []
+    for other in ids { if other != id { left.push(other) } }
+    ids = move left
+}
+
+priv fn follow_run(mut s:State) {
+    let live=agency.live_run(s.db,s.room)
+    if live==0 { return }
+    let .Some(i)=agency.find_mission(s.db,live) else { return }
+    s.recipient=s.db.missions[i].agent
+    s.mode=s.db.missions[i].mode.clone()
+}
+
+priv fn open_room(mut s: State, id: u64) {
+    let .Some(i) = agency.find_room(s.db, id) else { return }
+    let .Some(p)=agency.find_project(s.db,s.db.rooms[i].project) else { return }
+    if s.db.projects[p].archived || (s.db.rooms[i].archived && s.db.rooms[i].direct==0) {
+        s.error="Restore this item from Archived items in the sidebar first."
+        return
+    }
+    if agency.voice_busy(s.voice) { reset_voice(mut s) }
+    if s.db.rooms[i].archived {
+        if s.read_only { s.error=s.lock_note.clone(); return }
+        let restored=agency.set_chat_closed(mut s.db,id,false)
+        if !restored.error.is_empty() { s.error=restored.error.clone(); return }
+        s.rt.dirty=true
+    }
+    let draft=RoomDraft {text:s.draft.clone(),recipient:s.recipient,mode:s.mode.clone(),files:s.picks.clone()}
+    s.drafts.insert(s.room,move draft)
+    let saved=s.drafts.lookup(id) ?? RoomDraft {}
+    s.drafts.insert(id,RoomDraft {})
+    s.room = id
+    s.draft=saved.text.clone()
+    s.entry=ui.TextField {}
+    s.picks=saved.files.clone()
+    s.side=Inspector {}
+    if s.project!=s.db.rooms[i].project { s.topic=0; s.proposals=false; s.filter="";s.board_filter="";s.board_tab="runs";s.board_limit=15;s.board_room=false }
+    s.project = s.db.rooms[i].project
+    let group=s.db.projects[p].group
+    s.collapsed.retain(|g| g!=group)
+    let target = s.db.rooms[i].direct
+    s.recipient = if target == 0 { lead(s) } else { target }
+    s.mode = if target == 0 { "team" } else { "direct" }
+    if !s.draft.is_empty() || !s.picks.is_empty() {
+        s.recipient=saved.recipient
+        s.mode=saved.mode.clone()
+    } else { follow_run(mut s) }
+    s.page = "chat"
+    s.run = 0
+    s.limit = 15
+    s.form = Form {}
+}
+
+priv fn close_direct(mut s: State, id: u64) {
+    let .Some(i) = agency.find_room(s.db,id) else { return }
+    if s.db.rooms[i].project != s.project || s.db.rooms[i].archived { return }
+    let result=agency.set_chat_closed(mut s.db,id,true)
+    if !result.error.is_empty() { s.error=result.error.clone(); return }
+    s.rt.dirty=true
+    if s.room==id {
+        let page=s.page.clone()
+        let run=s.run
+        let fallback=agency.room_for(s.db,s.project)
+        open_room(mut s,fallback)
+        s.page=move page
+        s.run=run
+    }
+    for mission in s.db.missions {
+        if mission.room==id && !agency.terminal(mission.status) {
+            s.info="Chat closed. You can still manage its work in Board and Inbox."
+            break
+        }
+    }
+}
+
+priv fn open_form(mut s: State, page: str, id: u64) {
+    s.writing=Writing {}
+    let f = Form { page: page.clone(), id, provider: s.db.settings.default_provider }
+    let p = current_project(s)
+    match page {
+        "local" => {
+            f.endpoint=agency.LOCAL_CHAT
+            f.flag=agency.starter_available(s.db)
+            f.active=f.flag
+        }
+        "voice" => {
+            f.id=s.room
+            f.kind=if s.page=="settings" { "settings" } else { "setup" }
+            f.role=agency.preferred_language(s.db.settings)
+            f.flag=s.has_turbo && s.db.settings.voice_turbo
+            f.cpu_only=s.db.settings.voice_cpu
+        }
+        "project" => {
+            f.parent = s.db.projects[p].group
+            f.kind = "mixed"
+            if agency.find_project(s.db, id) is .Some(i) {
+                f.parent = s.db.projects[i].group
+                f.name = s.db.projects[i].name.clone()
+                f.body = s.db.projects[i].brief.clone()
+                f.web_checks=s.db.projects[i].web_checks
+                f.reviewer=agency.visual_reviewer(s.db,id)
+            }
+        }
+        "delete-department" => {
+            if id==0 || !agency.dept_belongs(s.db,id,s.project) { s.error="Choose a department in this project.";return }
+            f.name=dept_name(s.db,id)
+            let total:u64=0
+            for member in s.db.agents {
+                if member.project==s.project && member.dept==id { total+=1; f.summary=member.name.clone() }
+            }
+            if total>1 { f.summary="all $total members" }
+        }
+        "repo" => {
+            let pr=s.db.projects[p]
+            f.endpoint=pr.repository.clone()
+            f.web_checks=pr.web_checks
+            f.parent=pr.developer
+            f.kind=pr.checks.clone()
+            if f.parent==0 {
+                for a in s.db.agents {
+                    if a.project==pr.id && a.active && (agency.lower(a.role).contains("engineer") || agency.lower(a.role).contains("developer")) { f.parent=a.id; break }
+                }
+                if f.parent==0 { f.parent=pr.lead }
+            }
+        }
+        "file" => {
+            for item in s.db.artifacts {
+                if item.id==id { f.name=item.name.clone(); f.kind=item.verified.clone(); f.body=item.body.clone() }
+            }
+        }
+        "chat" => f.parent = if id == 0 { lead(s) } else { id }
+        "note" => f.parent = s.topic
+        "link" => { f.parent = s.topic; f.name = "depends on"; f.provider = 0 }
+        "agent" => {
+            if agency.find_agent(s.db, id) is .Some(i) {
+                let a = s.db.agents[i]
+                f.name = a.name.clone()
+                f.role = a.role.clone()
+                f.parent = a.dept
+                f.provider = a.provider
+                f.model=a.model.clone()
+                f.effort=a.effort.clone()
+                f.body = a.instructions.clone()
+                f.skills = a.skills.clone()
+                f.browser = a.browser
+                f.active = a.active
+                f.flag = a.id == lead(s)
+            }
+        }
+        "provider" => {
+            f.kind = "custom"
+            if agency.find_provider(s.db, id) is .Some(i) {
+                let c = s.db.providers[i]
+                f.name = c.name.clone()
+                f.kind = c.kind.clone()
+                f.role = c.model.clone()
+                f.endpoint = c.endpoint.clone()
+                f.env = c.key_env.clone()
+                f.active = c.enabled
+            }
+        }
+        "skill" => {
+            for x in s.db.skills {
+                if x.id == id { f.name = x.name.clone(); f.body = x.body.clone(); f.kind = x.origin.clone() }
+            }
+        }
+        "decision" => {
+            for q in s.db.inbox {
+                if q.id == id {
+                    f.summary = q.question.clone()
+                    f.kind = q.kind.clone()
+                    if agency.find_task(s.db, q.task) is .Some(i) { f.parent = s.db.tasks[i].mission }
+                }
+            }
+        }
+        "limits" => {
+            let c = s.db.settings
+            f.name = "${c.parallel}"
+            f.limit_calls=c.calls!=0
+            f.limit_time=c.minutes!=0
+            f.role = if f.limit_calls { "${c.calls}" } else { "30" }
+            f.body = if f.limit_time { "${c.minutes}" } else { "90" }
+            f.idle_minutes="${c.idle_minutes}"
+            f.env = "${c.retries}"
+            f.endpoint = c.domains.clone()
+        }
+        "recipient" => f.parent = s.recipient
+        "mode" => f.kind = s.mode.clone()
+        "draft" => f.body = s.draft.clone()
+        _ => ()
+    }
+    s.form = move f
+    s.error = ""
+}
+
+priv fn save_limits(mut db: agency.Store, f: Form) -> agency.Outcome {
+    let keys: [str;6] = ["parallel","calls","minutes","retries","domains","idle-minutes"]
+    let vals: [str;6] = [f.name.clone(),if f.limit_calls { f.role.clone() } else { "unlimited" },
+        if f.limit_time { f.body.clone() } else { "unlimited" },f.env.clone(),f.endpoint.clone(),f.idle_minutes.clone()]
+    let old = db.settings.clone()
+    for i in 0..6u64 {
+        let r = agency.set_option(mut db, keys[i], vals[i])
+        if !r.error.is_empty() { db.settings = move old; return move r }
+    }
+    agency.ok(1)
+}
+
+priv fn save_agent(mut db: agency.Store, project: u64, f: Form) -> agency.Outcome {
+    if f.flag && !f.active { return agency.problem("Your lead must be active.") }
+    let avatar_id = if agency.find_agent(db, f.id) is .Some(i) { db.agents[i].avatar } else { 0 }
+    let result = agency.agent_edit(mut db, agency.Agent { id: f.id, project, name: f.name.clone(), role: f.role.clone(),
+        instructions: f.body.clone(), dept: f.parent, provider: f.provider, model:f.model.clone(),effort:f.effort.clone(),skills: f.skills.clone(),
+        browser: f.browser, active: f.active, avatar: avatar_id })
+    if f.flag && result.error.is_empty() { return agency.make_lead(mut db, result.id) }
+    move result
+}
+
+priv fn commit_form(mut s: State) {
+    let limit=writing_limit(s.form.page)
+    if s.form.body.len()>limit {
+        s.error="This field accepts up to $limit UTF-8 bytes. Shorten the text to keep your edits."
+        return
+    }
+    let f = s.form.clone()
+    let project = s.project
+    let at = s.now
+    let out = match f.page {
+        "local" => agency.local_setup(mut s.db,f.model,f.endpoint,f.flag)
+        "repo" => { s.req="save-repo"; return }
+        "rename" => match f.kind {
+            "group" => agency.rename_group(mut s.db,f.id,f.name)
+            "room" => agency.rename_room(mut s.db,f.id,f.name)
+            "department" => agency.rename_department(mut s.db,f.id,f.name)
+            _ => return
+        }
+        "remove-group" => agency.remove_group(mut s.db,f.id,f.parent)
+        "archive-project" => agency.set_project_archived(mut s.db,f.id,true)
+        "archive-channel" => agency.set_channel_archived(mut s.db,f.id,true)
+        "move-project" => agency.move_project(mut s.db,f.id,f.parent,f.name)
+        "group" => agency.group_create(mut s.db, f.name)
+        "project" => agency.project_edit(mut s.db, f.id, f.parent, f.name, f.body, f.kind)
+        "department" => agency.department_create(mut s.db, project, f.name)
+        "delete-department" => {
+            if !agency.dept_belongs(s.db,f.id,project) { s.error="Department not found in this project.";return }
+            agency.delete_department(mut s.db,f.id,f.parent)
+        }
+        "agent" => save_agent(mut s.db, project, f)
+        "chat" => agency.room_create(mut s.db, project, f.parent, f.name)
+        "channel" => agency.room_create(mut s.db, if f.parent==0 { project } else { f.parent }, 0, f.name)
+        "note" => agency.observe(mut s.db, project, f.parent, f.body, at)
+        "topic" => agency.topic_create(mut s.db,project,f.name,f.role)
+        "link" => agency.relate(mut s.db,project,f.parent,f.name,f.provider)
+        "forget" => agency.review_note(mut s.db,f.id,false)
+        "unlink" => agency.unlink(mut s.db,f.id)
+        "skill" => agency.skill_create(mut s.db, f.name, f.body, if f.kind.is_empty() { "Custom" } else { f.kind.clone() })
+        "decision" => agency.answer(mut s.db, f.id, f.body, at)
+        "default-provider" => agency.set_option(mut s.db,"default","${f.provider}")
+        "probe" => {
+            if s.rt.probing!=0 { s.error="Wait for the current test.";return }
+            s.rt.test_provider=f.id
+            s.form=Form {}
+            return
+        }
+        "team-provider" => agency.assign_team(mut s.db,project,f.provider)
+        "limits" => save_limits(mut s.db, f)
+        "provider" => {
+            if f.id!=0 && (s.rt.probing==f.id || s.rt.test_provider==f.id) {
+                s.error="Wait for the connection test to finish before editing this provider."
+                return
+            }
+            agency.provider_edit(mut s.db, agency.Provider {
+                id: f.id, name: f.name.clone(), kind: f.kind.clone(), model: f.role.clone(),
+                endpoint: f.endpoint.clone(), key_env: f.env.clone(), enabled: f.active })
+        }
+        "stop" => agency.cancel_run(mut s.db, f.id, at)
+        "draft" => {
+            if f.body.len()>agency.MAX_TEXT { s.error="Shorten the message to 20 MB.";return }
+            if f.kind=="pick" {
+                if f.id>=s.picks.len() { s.error="Attachment no longer available.";return }
+                let previous=s.picks[f.id].file
+                let edited=agency.picked(previous.name,std.bytes.of_str(f.body),previous.owner_text)
+                if !edited.error.is_empty() { s.error=edited.error.clone();return }
+                edited.file.source_size=previous.source_size
+                let files:Vec<agency.Attachment>=[]
+                for i in 0..s.picks.len() {
+                    if i==f.id { files.push(edited.file.clone()) }
+                    else { files.push(s.picks[i].file.clone()) }
+                }
+                if !agency.valid_attachments(files) {
+                    s.error="Attachments can total up to 1 GB per message."
+                    return
+                }
+                s.picks[f.id]=move edited
+                s.form=Form {}
+                return
+            }
+            s.draft=f.body.clone()
+            s.form=Form {}
+            s.focus="message"
+            return
+        }
+        _ => return
+    }
+    if !out.error.is_empty() { s.error = out.error.clone(); return }
+    s.rt.dirty = true
+    s.form = Form {}
+    match f.page {
+        "local" => {
+            open_room(mut s,agency.room_for(s.db,out.id))
+            s.mode="direct"
+            s.req="refresh"
+            s.info="Local team saved. Try a message in Direct or switch to Team. No prompt sent yet."
+        }
+        "group" => { open_form(mut s, "project", 0); s.form.parent = out.id }
+        "project" => {
+            let _=agency.web_policy(mut s.db,out.id,if f.web_checks { "on" } else { "off" })
+            if f.id!=0 && f.web_checks {
+                let result=agency.visual_policy(mut s.db,out.id,f.reviewer,f.reviewer!=0)
+                if !result.error.is_empty() { s.error=result.error.clone();return }
+            }
+            if f.id==0 { open_room(mut s,agency.room_for(s.db,out.id)) }
+            else { s.collapsed.retain(|g| g!=f.parent);s.info="Project updated." }
+        }
+        "move-project" | "remove-group" | "archive-project" | "archive-channel" => finish_context_form(mut s,f)
+        "chat" | "channel" => open_room(mut s, out.id)
+        "department" => s.page = "team"
+        "delete-department" => {
+            s.page="team"
+            s.info=if f.summary.is_empty() { "Deleted ${f.name}." } else { "Deleted ${f.name}. Moved ${f.summary} to ${dept_name(s.db,f.parent)}." }
+        }
+        "topic" => { s.topic=out.id; s.filter=""; s.proposals=false }
+        "note" => { s.topic=f.parent; s.filter=""; s.proposals=false }
+        "link" => { s.topic=f.parent; s.filter=""; s.proposals=false }
+        "agent" => {
+            if !is_direct(s) && f.flag { s.recipient = out.id; s.mode = "team" }
+            s.info = "${f.name} saved to your team."
+        }
+        "default-provider" => s.info="New projects and hires will use ${agency.provider_name(s.db,f.provider)}."
+        "team-provider" => s.info="Updated the provider for all current agents in this project."
+        "provider" => { s.rt.tests.insert(out.id,"Not tested"); s.req = "refresh"; s.info = "Provider saved." }
+        "skill" => { s.info = "Skill saved. Assign it from an agent profile.";s.filter="";s.discovering=false }
+        "decision" => s.info = if f.kind=="limit" { "Limits updated for this run." } else { "Reply sent to the team." }
+        "limits" => s.info = "Saved. New runs and extensions will use these limits."
+        "stop" => s.info = "Run stopped. Saved drafts are still available."
+        _ => ()
+    }
+}
+
+priv fn change(mut s: State, key: str, move value: str) {
+    s.error = ""
+    match key {
+        "message" => s.draft=move value
+        "filter" => { s.filter = move value; s.limit = 15 }
+        "board-filter" => { s.board_filter=move value;s.board_limit=15;s.side=Inspector {} }
+        "name" => s.form.name = move value
+        "role" => s.form.role = move value
+        "body" => s.form.body = move value
+        "summary" => s.form.summary = move value
+        "endpoint" => {
+            if s.form.page=="local" {s.rt.local_models=agency.LocalModels {};s.form.section=0}
+            s.form.endpoint = move value
+        }
+        "agent-model" => { s.form.model=move value;check_effort(mut s) }
+        "env" => s.form.env = move value
+        "idle-minutes" => s.form.idle_minutes=move value
+        _ => ()
+    }
+}
+
+priv fn show_run(mut s: State, id: u64) {
+    s.side=Inspector {}
+    let .Some(i) = agency.find_mission(s.db, id) else { return }
+    let room = s.db.missions[i].room
+    if !agency.project_open(s.db,project_of(s.db,room)) {
+        s.error="Restore this project from Archived items to view the run."
+        return
+    }
+    // Inspecting a past run should not add a closed chat to the sidebar.
+    if room != s.room && agency.find_room(s.db,room) is .Some(r) {
+        if !s.db.rooms[r].archived { open_room(mut s, room) }
+        else if s.db.rooms[r].project!=s.project {
+            let team=agency.room_for(s.db,s.db.rooms[r].project)
+            open_room(mut s,team)
+        }
+    }
+    s.run = id
+    s.page = "run"
+    s.limit = 15
+}
+
+priv fn visit(mut s: State, key: str, id: u64) -> bool {
+    match key {
+        "chat" | "board" | "team" | "memory" | "inbox" | "brief" | "settings" | "providers" | "skills" | "search" => {
+            s.side=Inspector {}
+            s.page = key.clone()
+            s.filter = ""
+            s.limit = 15
+            s.form = Form {}
+        }
+        "open" => open_room(mut s, id)
+        "visit" => { let r = agency.room_for(s.db, id); open_room(mut s, r) }
+        "collapse" => toggle_id(mut s.collapsed, id)
+        "toggle-updates" => toggle_id(mut s.open_updates,id)
+        "older-updates" => {
+            let shown=s.older_updates.lookup(id) ?? 10
+            s.older_updates.insert(id,shown+10)
+        }
+        "panel" => s.show_team = !s.show_team
+        "sidebar" => {
+            s.db.settings.sidebar_hidden=!s.db.settings.sidebar_hidden
+            if !s.read_only { s.rt.dirty=true }
+        }
+        "run" => show_run(mut s, id)
+        "proposals" => { open_room(mut s,agency.room_for(s.db,id));s.page="memory";s.topic=0;s.proposals=true;s.filter="" }
+        "topic" => { s.topic=id; s.proposals=false; s.filter=""; s.limit=15 }
+        "pending" => { s.topic=0; s.proposals=true; s.filter=""; s.limit=15 }
+        "expand" => { s.limit += 15 }
+        "cancel" => { if s.form.page.is_empty() { s.page = if s.page == "run" { "board" } else { "chat" } }; s.form = Form {} }
+        "dismiss" => s.rt.notice = ""
+        "view-skill" => open_form(mut s, "skill", id)
+        "read-post" | "read-prompt" | "read-task" | "read-goal" | "read-outcome" => read_message(mut s,key,id)
+        "task-section" => read_message(mut s,"read-task",s.side.task,id)
+        "task-index" => { read_message(mut s,"read-task",s.side.task); s.form.contents=true }
+        "more-sections" => s.form.limit+=20
+        "reader-section" => {
+            let f=s.form
+            if f.page=="reader" && (id<f.sections.len() || (f.sections.is_empty() && id<(f.body.len()+PREVIEW_PAGE-1)/PREVIEW_PAGE)) {
+                s.form.section=id
+                s.form.contents=false
+                s.form.original=false
+            }
+        }
+        "reader-index" => { s.form.contents=!s.form.contents;s.form.original=false }
+        "reader-original" => { s.form.original=!s.form.original;s.form.contents=false }
+        "file" => open_form(mut s,"file",id)
+        "copy" | "copy-result" | "copy-brief" | "copy-file" | "checkout" | "refresh" | "export" | "reveal" | "view-home" => { s.req = key.clone(); s.req_id = id }
+        _ => return false
+    }
+    true
+}
+
+priv fn normal_tap(mut s: State, key: str, id: u64) {
+    if key=="tour" {start_tour(mut s,1);return}
+    if key=="cancel" || key=="close" || key=="preview-pick" || key=="form-draft" || key=="suggest" {s.writing=Writing {}}
+    s.info = ""
+    s.error = ""
+    if agency.voice_busy(s.voice) {
+        if key=="cancel" { reset_voice(mut s);s.focus="message";return }
+        if key=="voice-send" || key=="voice-edit" || key=="send" {
+            stop_voice(mut s,key=="voice-edit")
+            return
+        }
+        if key=="dictate" || key=="paste-message" || key=="paste-image" || key=="steer" { return }
+        if key!="panel" && key!="expand" && key!="dismiss" && key!="collapse" { reset_voice(mut s) }
+    }
+    if key=="close" { s.rt.role=agency.RoleDraft {} }
+    if key!="close" && s.form.page=="project" && s.form.menu=="visual" {
+        if key=="cancel" { s.form.menu="";return }
+        if key=="review-choice" && !s.read_only { s.form.candidate=id;return }
+        if key=="review-allow" && !s.read_only && s.form.candidate!=0 && s.form.web_checks {
+            s.form.reviewer=s.form.candidate
+            s.form.menu=""
+            commit_form(mut s)
+        }
+        return
+    }
+    if key!="close" && s.form.page=="agent" && s.form.menu=="role-draft" {
+        if key=="cancel" || (key=="apply-ai" && !s.rt.role.text.is_empty() && !s.read_only) {
+            if key=="apply-ai" { s.form.body=s.rt.role.text.clone() }
+            s.rt.role=agency.RoleDraft {}
+            s.form.menu=""
+        } else if key=="send-ai" && !s.read_only && !s.rt.role.active && !agency.role_pending(s.rt.role) && s.rt.role.text.is_empty() {
+            s.rt.role=agency.RoleDraft {provider:s.form.provider,title:s.form.role.clone(),summary:s.form.summary.clone(),
+                model:s.form.model.clone(),effort:s.form.effort.clone()}
+        }
+        return
+    }
+    if side_action(mut s,key,id) { return }
+    if visit(mut s, key, id) { return }
+    if s.read_only { s.error = s.lock_note.clone(); return }
+    if key=="skip-welcome" || key=="welcome-providers" {
+        s.db.settings.welcome_pending=false
+        s.rt.dirty=true
+        if key=="welcome-providers" {let _=visit(mut s,"providers",0)}
+        else {s.focus="message"}
+        return
+    }
+    if key=="local-default" { s.form.flag=!s.form.flag;return }
+    if s.form.page=="local" {
+        if key=="find-local" {
+            s.form.section=0
+            s.rt.local_models=agency.LocalModels {pending:true,endpoint:s.form.endpoint.clone()}
+            return
+        }
+        if key=="page-local" && id<s.rt.local_models.names.len() {s.form.section=id;return}
+        if key=="pick-local" && id<s.rt.local_models.names.len() {
+            s.form.model=s.rt.local_models.names[id].clone()
+            s.rt.local_models=agency.LocalModels {}
+            s.form.section=0
+            return
+        }
+    }
+    if composer_action(mut s,key,id) { return }
+    if key.starts_with("preset-") && s.form.page=="project" && s.form.id==0 {
+        let preset=key.replace("preset-","")
+        if agency.preset_keys().contains(preset) { s.form.kind=move preset; s.form.menu="" }
+        return
+    }
+    if key.starts_with("menu-") {
+        let menu = key.replace("menu-","")
+        s.form.menu = if s.form.menu == menu { "" } else { menu.clone() }
+        return
+    }
+    if key.starts_with("form-") { open_form(mut s, key.replace("form-", ""), id); return }
+    if key.starts_with("pref-") {
+        let r = agency.set_option(mut s.db, key.replace("pref-", ""), if id == 0 { "off" } else { "on" })
+        if !r.error.is_empty() { s.error = r.error.clone() } else { s.rt.dirty = true }
+        return
+    }
+    match key {
+        "close-chat" => close_direct(mut s,id)
+        "more-chats" => s.form.limit+=12
+        "locate-agent" => {
+            if agency.find_agent(s.db,id) is .Some(i) {
+                if !agency.project_open(s.db,s.db.agents[i].project) { s.error="Restore this project first.";return }
+                let r = agency.room_for(s.db,s.db.agents[i].project)
+                if s.project!=s.db.agents[i].project { open_room(mut s,r) }
+                s.page = "team"
+                open_form(mut s,"agent",id)
+            }
+        }
+        "test-alert" => s.rt.test_alert=true
+        "reply-run" => {
+            for q in s.db.inbox {
+                if !q.resolved && agency.find_task(s.db,q.task) is .Some(t) && s.db.tasks[t].mission==id {
+                    open_form(mut s,"decision",q.id);return
+                }
+            }
+            s.page="inbox"
+        }
+        "save" => commit_form(mut s)
+        "restore-project" | "restore-channel" => restore_item(mut s,key,id)
+        "hire" => { open_form(mut s, "agent", 0); s.form.parent = id }
+        "add-project" => { open_form(mut s, "project", 0); s.form.parent = id }
+        "parent" => { s.form.parent = id; s.form.menu = "" }
+        "provider" => {
+            if s.form.provider!=id { s.form.model=""; s.form.effort="" }
+            s.form.provider = id
+            s.form.menu = ""
+        }
+        "choose-model" => select_model(mut s,id)
+        "choose-effort" => select_effort(mut s,id)
+        "active" => s.form.active = !s.form.active
+        "browser" => s.form.browser = !s.form.browser
+        "web-checks" => {
+            s.form.web_checks=!s.form.web_checks
+            if !s.form.web_checks { s.form.reviewer=0 }
+        }
+        "review-setup" => review_setup(mut s)
+        "review-off" => s.form.reviewer=0
+        "limit-calls" => s.form.limit_calls=!s.form.limit_calls
+        "limit-time" => s.form.limit_time=!s.form.limit_time
+        "flag" => s.form.flag = !s.form.flag
+        "assign" => toggle_id(mut s.form.skills, id)
+        "checks-git" | "checks-node" | "checks-blood" => { s.form.kind=key.replace("checks-",""); s.form.flag=false }
+        "detach" => { s.form.endpoint="";s.req="save-repo" }
+        "browse-repo" => s.req="browse-repo"
+        "type" => s.form.kind = if id == 1 { "local" } else { "custom" }
+        "approve-note" | "decline-note" => {
+            let result = agency.review_note(mut s.db,id,key=="approve-note")
+            if result.error.is_empty() { s.rt.dirty=true }
+            else { s.error=result.error.clone() }
+        }
+        "draft-ai" => {
+            let issue=agency.role_issue(s.form.role,s.form.summary)
+            if !issue.is_empty() { s.error=move issue; return }
+            let .Some(i)=agency.find_provider(s.db,s.form.provider) else { s.error="Choose a provider.";return }
+            if !s.db.providers[i].enabled { s.error="Choose an enabled provider for this draft.";return }
+            s.rt.role=agency.RoleDraft {}
+            s.form.menu="role-draft"
+        }
+        "suggest" => {
+            if s.form.summary.trim().is_empty() { s.error = "Describe what you want this agent to own." }
+            else { s.form.body = agency.suggest(s.form.role, s.form.summary) }
+        }
+        "starter" => {
+            if !s.draft.is_empty() || agency.voice_busy(s.voice) { return }
+            let items=project_starters(s)
+            if id>0 && id<=items.len() { s.draft=items[id-1].text.clone(); s.focus="message" }
+        }
+        "extend-run" | "remove-run-limits" => {
+            if s.form.page!="decision" || s.form.kind!="limit" { return }
+            s.form.body=if key=="extend-run" { "extend" } else { "unlimited" }
+            commit_form(mut s)
+        }
+        "target" => {
+            s.recipient = id
+            s.mode = if id == lead(s) { "team" } else { "direct" }
+            s.form = Form {}
+        }
+        "direct" | "team-mode" | "persistent" => {
+            s.mode = if key == "team-mode" { "team" } else { key.clone() }
+            if key != "direct" { s.recipient = lead(s) }
+            s.form = Form {}
+        }
+        "pause" | "resume" => {
+            let r = agency.pause_run(mut s.db, id, key == "pause", s.now)
+            if !r.error.is_empty() { s.error = r.error.clone() } else { s.rt.dirty = true }
+        }
+        "default" => {
+            let r = agency.set_option(mut s.db, "default", "$id")
+            if !r.error.is_empty() { s.error = r.error.clone() } else { s.rt.dirty = true }
+        }
+        "library" => { s.discovering=false; s.filter=""; s.limit=15 }
+        "discover" | "import" | "read" | "writing-paste" => s.req = key.clone()
+        "review-skill" => {
+            if id>=s.catalog.len() { return }
+            open_form(mut s,"skill",0)
+            s.form.endpoint=s.catalog[id].path.clone()
+            s.form.name=s.catalog[id].name.clone()
+            s.req="read"
+        }
+        "close" => open_form(mut s, "close", 0)
+        "retry-save" => { s.rt.error = ""; s.rt.dirty = true }
+        _ => ()
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.tour.step!=0 {tour_update(mut s,move msg,mut cmds);return}
+    match move msg {
+        .Tick => {
+            if s.focus=="message" {
+                if s.page=="chat" && s.form.page.is_empty() && !agency.voice_busy(s.voice) {
+                    cmds.focus(ui.key("root").child("agency").child("main").child("work").child("chat").child("dock").child("composer").child("message"))
+                }
+                s.focus=""
+            }
+        }
+        .Context {kind,id,x,y} => {
+            s.menu=ContextMenu {}
+            if kind!="dismiss" { open_context(mut s,kind,id,x,y) }
+        }
+        .Viewport { focused, height } => {
+            s.pulse_window = focused && height > 0.0
+            if !s.pulse_window { s.menu=ContextMenu {} }
+        }
+        .Exit => cmds.quit()
+        .Change { key, text } => {
+            s.intro_ns=INTRO_NS
+            change(mut s, key, move text)
+        }
+        .Write {ev,cols,rows,cell} => writing_event(mut s,move ev,cols,rows,cell)
+        .Edit { change } => {
+            s.intro_ns=INTRO_NS
+            apply_edit(mut s,change)
+        }
+        .Tap { key, id } => {
+            if key=="dismiss-intro" || s.intro_ns<INTRO_NS && key=="cancel" {
+                s.intro_ns=INTRO_NS
+                return
+            }
+            s.intro_ns=INTRO_NS
+            let local=s.form.page=="local"
+            tap(mut s, key, id)
+            if s.tour.step!=0 {return}
+            if local && s.form.page!="local" {s.rt.local_models=agency.LocalModels {}}
+            if s.form.page.is_empty() && !s.writing.page.is_empty() {s.writing=Writing {}}
+            if s.form.page=="rename" {
+                cmds.focus(ui.key("root").child("dialog").child("modal-rename").child("body").child("field-name").child("name"))
+            }
+            if !s.form.page.is_empty() { return }
+            if s.focus == "message" || key == "send" || key == "open" || key == "chat" {
+                cmds.focus(ui.key("root").child("agency").child("main").child("work").child("chat").child("dock").child("composer").child("message"))
+                s.focus = ""
+            }
+            if key == "search" {
+                cmds.focus(ui.key("root").child("agency").child("main").child("work").child("search").child("filter"))
+            }
+            if key=="focus-board" || key=="board-clear" {
+                cmds.focus(ui.key("root").child("agency").child("main").child("work").child("board").child("search").child("board-filter"))
+            }
+        }
+    }
+}
+
+priv fn show_in_folder(mut s: State, path: str, folder: bool) needs { ui.desktop.Host, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if path.is_empty() { return }
+    if std.os.target() is .Linux {
+        let dir=if folder { path.clone() } else { std.path.parent(path) ?? "" }
+        let opener=agency.locate("xdg-open")
+        if !dir.is_empty() && !opener.is_empty() {
+            let cmd=std.sys.command(opener)
+            cmd.args=[std.path.resolve(dir) ?? dir.clone()]
+            cmd.timeout_ns=4000000000
+            let spec=agency.Launch { command:move cmd,kind:"folder" }
+            if (try agency.execute(spec)) is .Ok(out) && out.status is .Code(0) { return }
+        }
+    } else if (try ui.desktop.reveal_file(path)).is_ok() { return }
+    s.info=path.clone()
+    s.form=Form {}
+}
+
+priv fn handle_request(mut s: State, handle: u64) needs { ui.WindowHost, ui.desktop.Host, TransferHost, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let req = s.req.clone()
+    s.req = ""
+    if side_request(mut s,handle,req) { return }
+    if req.starts_with("writing-") {writing_clipboard(mut s,handle,req);return}
+    if req=="paste-message" || req=="paste-image" {
+        if s.read_only { return }
+        let picker=req=="paste-image" && s.form.page=="attachments"
+        if !picker && (!s.form.page.is_empty() || s.page!="chat" || s.pending_room!=s.room) { return }
+        if receive_transfer(mut s,handle,true) { return }
+        let raw=ui.engine.host_clipboard_read(handle) ?? ""
+        if raw.is_empty() { s.error="Copy text, a supported image or local files first.";return }
+        paste_text(mut s,raw)
+        if s.error.is_empty() { s.form=Form {};s.focus="message" }
+        return
+    }
+    if composer_request(mut s,req) { return }
+    if req=="discover" {
+        s.catalog=agency.discover_skills()
+        s.discovering=true
+        s.filter=""
+        s.limit=15
+        return
+    }
+    if req=="browse-repo" {
+        let paths=ui.desktop.open_files(ui.desktop.OpenFileOptions { title:.Some("Choose a local Git repository"),can_choose_files:false,can_choose_directories:true }) ?? .None
+        if move paths is .Some(files) && !files.is_empty() { s.form.endpoint=files[0].clone() }
+        return
+    }
+    if req=="save-repo" {
+        if s.read_only { return }
+        let path=s.form.endpoint.trim()
+        if !path.is_empty() {
+            if !agency.repo_exists(path) { s.error="Choose a Git folder with a .git directory.";return }
+            if s.form.kind!="git" && !s.form.flag { s.error="Confirm that you trust this local test suite or switch to Git checks.";return }
+            if agency.locate("git").is_empty() { s.error="Install Git before connecting a repository.";return }
+        }
+        let saved=agency.attach_repo(mut s.db,s.project,path,s.form.parent,s.form.kind)
+        if !saved.error.is_empty() { s.error=saved.error.clone();return }
+        let _=agency.web_policy(mut s.db,s.project,if s.form.web_checks { "on" } else { "off" })
+        s.form=Form {}
+        s.rt.dirty=true
+        s.info=if path.is_empty() { "Repository disconnected. Previous copies remain in the data folder." } else { "Repository connected for new team runs. Your original stays separate." }
+        return
+    }
+    if req=="checkout" {
+        let .Some(m)=agency.find_mission(s.db,s.req_id) else { return }
+        let path=agency.checkout_path(s.rt.home,s.db.missions[m])
+        show_in_folder(mut s,path,true)
+        return
+    }
+    if req=="copy-file" {
+        if ui.engine.host_clipboard_write(handle,s.form.body) { s.info="Copied to clipboard."; s.form=Form {} }
+        else { s.error="The clipboard is not available." }
+        return
+    }
+    if req=="file-path" || req=="file-folder" {
+        let .Some(i)=agency.find_artifact(s.db,s.req_id) else { return }
+        let file=s.db.artifacts[i]
+        if !can_inspect(s,file.task) { return }
+        let path=agency.available_artifact(s.rt.home,s.db,file)
+        if path.is_empty() { s.error="File unavailable on disk. Preview its saved snapshot instead.";return }
+        if req=="file-folder" { show_in_folder(mut s,path,false) }
+        else if ui.engine.host_clipboard_write(handle,path) { s.info="Path copied." }
+        else { s.error="The clipboard is not available." }
+        return
+    }
+    if req == "copy" || req == "copy-result" || req=="copy-brief" || req=="copy-task" {
+        let body = ""
+        if req=="copy-brief" { body=agency.brief_markdown(agency.brief(s.db,s.now)) }
+        else if req=="copy-task" {
+            if !can_inspect(s,s.req_id) { return }
+            let .Some(i)=agency.find_task(s.db,s.req_id) else { return }
+            body=s.db.tasks[i].result.clone()
+            if body.is_empty() { return }
+        }
+        else if req == "copy" {
+            for post in s.db.posts {
+                if post.id!=s.req_id { continue }
+                let .Some(text)=copied_message(s.rt.home,post) else {
+                    s.error="Could not verify the saved text. Your clipboard is unchanged."
+                    return
+                }
+                body=move text
+                break
+            }
+            if body.is_empty() { return }
+        } else if agency.find_mission(s.db,s.req_id) is .Some(i) { body = s.db.missions[i].result.clone() }
+        if ui.engine.host_clipboard_write(handle,body) { s.info = "Copied to clipboard." }
+        else { s.error = "The clipboard is not available." }
+        return
+    }
+    if req == "refresh" { inspect_providers(mut s); return }
+    if req == "import" || req == "read" {
+        if req == "import" {
+            let paths = ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                title: .Some("Select a skill document"), allowed_extensions: ["md", "txt"] }) ?? .None
+            let .Some(files) = move paths else { return }
+            if files.is_empty() { return }
+            s.form.endpoint = files[0].clone()
+        }
+        let text = agency.read_skill(s.form.endpoint.trim())
+        if text.is_empty() || text.len() > 65536 { s.error = "Select a readable, nonempty file up to 64 KiB."; return }
+        s.form.body = move text
+        s.form.kind = "Imported"
+        return
+    }
+    if req == "export" {
+        let id = s.req_id
+        if std.os.target() is .Linux {
+            let dir=std.path.join(s.rt.home,"reports")
+            let dest=std.path.join(dir,"run-$id-${s.now}.md")
+            if (try std.sys.Fs.make_dir_all(dir)).is_err() || (std.sys.Fs.exists(dest) ?? true) ||
+                (try std.sys.Fs.write_atomic(dest,agency.report(s.db,id))).is_err() {
+                s.error="Could not save this report to the agency data folder."
+            } else { s.info="Report saved to $dest" }
+            return
+        }
+        let suggestion = "run-$id.md"
+        let path = ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: .Some("Export run report"), default_name: .Some(suggestion.clone()), allowed_extensions: ["md"] }) ?? .None
+        let .Some(dest) = move path else { return }
+        if (try std.sys.write_text(dest, agency.report(s.db,id))).is_err() { s.error = "Unable to write the report." }
+        else { s.info = "Report saved to $dest" }
+        return
+    }
+    if req == "reveal" || req == "view-home" {
+        let path = agency.store_path(s.rt.home)
+        if req == "reveal" {
+            for item in s.db.artifacts {
+                if item.id == s.req_id { path = agency.artifact_path(s.rt.home, s.db, item) }
+            }
+        }
+        show_in_folder(mut s,path,false)
+    }
+}
+
+priv fn drive_update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s,move msg,mut cmds)
+    move cmds
+}

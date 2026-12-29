@@ -1,0 +1,59 @@
+namespace documents
+
+@derive(Copy)
+@repr(transparent) priv struct Document { priv raw:u64 }
+@derive(Copy)
+@repr(transparent) priv struct Page { priv raw:u64 }
+@derive(Copy)
+@repr(transparent) priv struct TextPage { priv raw:u64 }
+
+// The slice parameter expands to a pointer and size_t. PDFium borrows
+// those bytes through FPDF_CloseDocument. Link only the no-V8, no-XFA build.
+priv extern service Pdf {
+    fn start() = "FPDF_InitLibrary";
+    fn finish() = "FPDF_DestroyLibrary";
+    fn load(data:[u8], password:std.ffi.CStr) -> Option<Document> = "FPDF_LoadMemDocument64";
+    fn close(doc:Document) = "FPDF_CloseDocument";
+    fn security(doc:Document) -> i32 = "FPDF_GetSecurityHandlerRevision";
+    fn pages(doc:Document) -> i32 = "FPDF_GetPageCount";
+    fn page(doc:Document,index:i32) -> Option<Page> = "FPDF_LoadPage";
+    fn close_page(page:Page) = "FPDF_ClosePage";
+    fn text(page:Page) -> Option<TextPage> = "FPDFText_LoadPage";
+    fn close_text(text:TextPage) = "FPDFText_ClosePage";
+    fn count(text:TextPage) -> i32 = "FPDFText_CountChars";
+    fn scalar(text:TextPage,index:i32) -> u32 = "FPDFText_GetUnicode";
+}
+
+priv fn read_page(doc:Document,index:i32,mut out:std.bytes.Bytes) -> u8 needs { Pdf } {
+    let .Some(page)=Pdf.page(doc,index) else { return INVALID }
+    defer Pdf.close_page(page)
+    let .Some(text)=Pdf.text(page) else { return INVALID }
+    defer Pdf.close_text(text)
+    let count=Pdf.count(text)
+    if count<0 { return INVALID }
+    if count.to_u64()>MAX_OUTPUT { return TOO_BIG }
+    if count==0 { return 0 }
+    if out.len()!=0 { out.push_bytes("\n\n") }
+    for i in 0..count.to_u64() {
+        let cp=Pdf.scalar(text,i.to_i32())
+        if cp==13 || cp==0 { continue }
+        if cp==9 || cp==10 || cp>=32 { let _=out.push_scalar(cp) }
+        if out.len()>MAX_OUTPUT { return TOO_BIG }
+    }
+    0
+}
+
+priv fn read_pdf(data:[u8],mut out:std.bytes.Bytes) -> u8 needs { Pdf } {
+    Pdf.start()
+    defer Pdf.finish()
+    let .Some(doc)=Pdf.load(data,c"") else { return INVALID }
+    defer Pdf.close(doc)
+    if Pdf.security(doc)>=0 { return PROTECTED }
+    let pages=Pdf.pages(doc)
+    if pages<1 { return EMPTY }
+    for i in 0..pages.to_u64() {
+        let result=read_page(doc,i.to_i32(),mut out)
+        if result!=0 { return result }
+    }
+    0
+}

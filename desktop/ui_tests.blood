@@ -1,0 +1,284 @@
+namespace studio
+
+priv fn frame(mut scene: ui.Scene<Msg>, s: State) {
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s,mut sh,ui.OutlineText {},render)
+}
+
+priv fn input_event(mut scene: ui.Scene<Msg>, mut s: State, e: ui.Input) {
+    scene.input_with(mut s,e,render,drive_update)
+    frame(mut scene,s)
+}
+
+priv fn click_at(mut scene: ui.Scene<Msg>, mut s: State, x: f32, y: f32) {
+    input_event(mut scene,mut s,.Move { x,y })
+    input_event(mut scene,mut s,.Down { x,y })
+    input_event(mut scene,mut s,.Up { x,y })
+}
+
+priv fn click_node(mut scene: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
+    let .Some(b) = scene.rect_of(id) else { return false }
+    click_at(mut scene,mut s,b.x+b.w*0.5,b.y+b.h*0.5)
+    true
+}
+
+priv fn chrome() -> ui.Id { ui.key("root").child("agency") }
+priv fn work_area() -> ui.Id { chrome().child("main").child("work") }
+
+test "pointer and Enter in the native composer start one persistent run" {
+    let s = initial(agency.agency_store(),"qa",100)
+    let scene = ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let composer = work_area().child("chat").child("dock").child("composer")
+    let message = composer.child("message")
+    assert click_node(mut scene,mut s,composer.child("toolbar").child("mode"))
+    assert s.form.page=="mode"
+    let modal = ui.key("root").child("dialog").child("modal-mode")
+    assert click_node(mut scene,mut s,modal.child("body").child("persistent"))
+    assert s.mode=="persistent"
+    assert s.form.page.is_empty()
+    assert click_node(mut scene,mut s,message)
+    input_event(mut scene,mut s,.Commit { text: "Verifică proiectul și raportează." })
+    assert s.draft=="Verifică proiectul și raportează."
+    input_event(mut scene,mut s,.Key { key: .Enter })
+    assert s.draft.is_empty()
+    assert s.db.missions.len()==1
+    assert s.db.missions[0].mode=="persistent"
+    assert s.db.missions[0].budget==0 && s.db.missions[0].deadline==0
+    assert s.rt.dirty
+}
+
+test "agent editor accepts typed instructions and autofill before saving" {
+    let s = initial(agency.agency_store(),"qa",100)
+    let scene = ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,work_area().child("roster").child("heading").child("add"))
+    assert s.form.page=="agent"
+    let modal = ui.key("root").child("dialog").child("modal-agent")
+    let body = modal.child("body")
+    let identity = body.child("identity")
+    assert click_node(mut scene,mut s,identity.child("field-name").child("name"))
+    input_event(mut scene,mut s,.Commit { text: "Alex" })
+    assert s.form.name=="Alex"
+    assert click_node(mut scene,mut s,identity.child("field-role").child("role"))
+    input_event(mut scene,mut s,.Commit { text: "Design manager" })
+    let generate = body.child("assist").child("generate")
+    assert click_node(mut scene,mut s,generate.child("summary"))
+    input_event(mut scene,mut s,.Commit { text: "Prototype checkouts" })
+    assert click_node(mut scene,mut s,generate.child("autofill"))
+    assert s.form.body.contains("Prototype checkouts")
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.error.is_empty()
+    assert s.form.page.is_empty()
+    assert s.db.agents.len()==6
+    assert s.db.agents[5].instructions.contains("journey")
+}
+
+test "compact layout preserves drafts and keeps modal clicks out of the chat" {
+    let s = initial(agency.agency_store(),"qa",100)
+    let scene = ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    assert scene.rect_of(work_area().child("roster")).is_none()
+    let starter = work_area().child("chat").child("welcome").child("starts").child("start-2")
+    assert click_node(mut scene,mut s,starter)
+    assert s.draft.contains("prototype")
+    let old = s.draft.clone()
+    assert scene.rect_of(starter).is_none()
+    tap(mut s,"starter",1)
+    assert s.draft==old
+    input_event(mut scene,mut s,.Key { key: .Char { ch: 'n' }, mods: ui.Mods { ctrl: true, cmd: true } })
+    assert s.form.page=="chat"
+    click_at(mut scene,mut s,65.0,177.0)
+    assert s.page=="chat"
+    assert s.form.page=="chat"
+    let dialog = ui.key("root").child("dialog").child("modal-chat")
+    assert click_node(mut scene,mut s,dialog.child("body").child("members").child("agent-104"))
+    assert click_node(mut scene,mut s,dialog.child("actions").child("save"))
+    assert s.mode=="direct" && s.recipient==104
+    assert s.draft.is_empty()
+    let dm = s.room
+    s.draft = "Private draft"
+    open_room(mut s,101)
+    assert s.draft==old
+    open_room(mut s,dm)
+    assert s.draft=="Private draft"
+}
+
+test "settings rollback and read-only lock prevent partial changes" {
+    let s = initial(agency.agency_store(),"qa",100)
+    open_form(mut s,"limits",0)
+    tap(mut s,"limit-calls",0)
+    s.form.name="5"
+    s.form.role="0"
+    tap(mut s,"save",0)
+    assert !s.error.is_empty()
+    assert s.db.settings.parallel==3
+    s.form.role="42"
+    tap(mut s,"save",0)
+    assert s.error.is_empty() && s.db.settings.parallel==5 && s.db.settings.calls==42
+    s.read_only = true
+    s.draft = "no"
+    tap(mut s,"send",0)
+    tap(mut s,"pref-browser",1)
+    assert !s.db.settings.browser && s.db.missions.is_empty()
+}
+
+test "primary search shortcut places the caret in the search field" {
+    let s = initial(agency.agency_store(),"qa",100)
+    let scene = ui.Scene.open<Msg>(2048,1320.0,850.0)
+    s.page="inbox"
+    frame(mut scene,s)
+    let mods = ui.Mods { cmd: true, ctrl: !(std.os.target() is .Linux) }
+    input_event(mut scene,mut s,.Key { key: .Char { ch: 'k' }, mods })
+    assert s.page=="search"
+    input_event(mut scene,mut s,.Commit { text: "launch" })
+    assert s.filter=="launch"
+}
+
+test "a provider test needs confirmation and the default is separate from existing profiles" {
+    let s=initial(agency.agency_store(),"qa",100)
+    tap(mut s,"form-default-provider",0)
+    tap(mut s,"provider",3)
+    tap(mut s,"save",0)
+    assert s.db.settings.default_provider==3 && s.db.agents[0].provider==1
+    tap(mut s,"form-team-provider",0)
+    tap(mut s,"provider",3)
+    tap(mut s,"save",0)
+    assert s.db.agents[0].provider==3 && s.db.agents[4].provider==3
+    tap(mut s,"form-probe",3)
+    assert s.rt.test_provider==0
+    tap(mut s,"cancel",0)
+    assert s.rt.test_provider==0
+    tap(mut s,"form-probe",3)
+    tap(mut s,"save",0)
+    assert s.rt.test_provider==3 && s.db.missions.is_empty()
+}
+
+test "a long draft is changed only after the owner accepts the preview" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    s.draft="First paragraph."
+    frame(mut scene,s)
+    let button=work_area().child("chat").child("dock").child("composer").child("toolbar").child("expand")
+    assert click_node(mut scene,mut s,button)
+    assert s.form.page=="draft"
+    change(mut s,"body","First paragraph.\n\nSecond line.")
+    assert s.draft=="First paragraph."
+    tap(mut s,"save",0)
+    assert s.draft.contains("\n\nSecond line.")
+    assert s.db.missions.is_empty()
+}
+
+test "new messages scroll into view without moving the composer" {
+    let s = initial(agency.agency_store(),"qa",100)
+    let scene = ui.Scene.open<Msg>(2048,1320.0,850.0)
+    for i in 0..14u64 {
+        agency.post(mut s.db,101,1,104,106,"question","Line $i. What color did you use on the landing page?",i)
+    }
+    frame(mut scene,s)
+    let area = work_area().child("chat")
+    let id = area.child("history-101")
+    let dock = area.child("dock")
+    let initial_dock = scene.rect_of(dock)
+    assert follow_chat(mut scene,mut s)
+    frame(mut scene,s)
+    assert scene.scroll_of(id)>50.0
+    assert initial_dock==scene.rect_of(dock)
+    assert !follow_chat(mut scene,mut s)
+}
+
+test "long handoffs stay readable without burying the next reply or editing a checkpoint" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    let long="Începutul raportului\n"
+    for i in 0..350u64 { long.push("Control $i — verificarea aplicației în Linux și Windows.\n") }
+    long.push("Ultima linie")
+    agency.post(mut s.db,101,0,104,102,"handoff",long,10)
+    agency.post(mut s.db,101,0,102,0,"result","A short conclusion.",12)
+    let one=s.db.posts[0].id
+    let two=s.db.posts[1].id
+    assert excerpt(long).len()<900
+    assert excerpt("Normal")=="Normal"
+    s.read_only=true
+    frame(mut scene,s)
+    let chat=work_area().child("chat").child("history-101")
+    let .Some(later)=scene.rect_of(chat.child("post-$two")) else { assert false;return }
+    assert later.y<590.0
+    assert click_node(mut scene,mut s,chat.child("post-$one").child("entry").child("read-text"))
+    assert s.form.page=="reader" && s.form.body==long
+    let dialog=ui.key("root").child("dialog").child("modal-reader")
+    assert scene.rect_of(dialog.child("actions").child("save")).is_none()
+    assert click_node(mut scene,mut s,dialog.child("actions").child("done"))
+    assert s.form.page.is_empty() && !s.rt.dirty
+}
+
+test "role generation sends nothing until confirmed and a draft is only applied on request" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    let initial_role=s.db.agents[0].instructions.clone()
+    open_form(mut s,"agent",102)
+    s.form.provider=3
+    s.form.summary="Verifică lansarea."
+    frame(mut scene,s)
+    let modal=ui.key("root").child("dialog").child("modal-agent")
+    let optional=modal.child("body").child("assist").child("generate").child("draft-ai")
+    let actions=modal.child("actions")
+    assert click_node(mut scene,mut s,optional)
+    assert s.form.menu=="role-draft" && !agency.role_pending(s.rt.role)
+    assert click_node(mut scene,mut s,actions.child("back"))
+    assert s.form.menu.is_empty() && s.form.summary=="Verifică lansarea." && !agency.role_pending(s.rt.role)
+    assert click_node(mut scene,mut s,optional)
+    assert click_node(mut scene,mut s,actions.child("generate"))
+    assert agency.role_pending(s.rt.role) && s.rt.role.provider==3
+    assert s.rt.role.title=="Team lead" && s.rt.role.summary=="Verifică lansarea."
+    assert s.db.missions.is_empty() && !s.rt.dirty
+    assert scene.rect_of(actions.child("generate")).is_none()
+    s.rt.role.active=true
+    tap(mut s,"cancel",0)
+    assert !s.rt.role.active && s.form.body==initial_role
+    tap(mut s,"draft-ai",0)
+    tap(mut s,"send-ai",0)
+    s.rt.role=agency.RoleDraft {text:"Check releases and attach evidence."}
+    scene.invalidate()
+    frame(mut scene,s)
+    assert s.form.body==initial_role
+    assert click_node(mut scene,mut s,actions.child("apply"))
+    assert s.form.body.contains("Check releases") && s.form.menu.is_empty()
+    assert s.db.agents[0].instructions==initial_role
+    tap(mut s,"save",0)
+    assert s.db.agents[0].instructions.contains("Check releases")
+}
+
+test "an offscreen team is visible in the sidebar without scrolling the open chat" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let other=agency.new_project(mut s.db,10,"Fieldwork","","lead")
+    let room=agency.room_for(s.db,other)
+    assert track_room(mut s)
+    assert !track_room(mut s)
+    let _=agency.start(mut s.db,room,0,"persistent","Choose the next step",100)
+    let first=agency.claim(mut s.db,101)
+    let running=activity_by_id(s)
+    assert running.lookup(other)==.Some(WORKING)
+    assert running.lookup(10)==.Some(WORKING)
+    assert !track_room(mut s)
+    agency.receive(mut s.db,first,1,agency.Reply {action:"owner",text:"When?"},110)
+    let waiting=activity_by_id(s)
+    assert waiting.lookup(room)==.Some(NEEDS_REPLY)
+    assert waiting.lookup(other)==.Some(NEEDS_REPLY)
+    assert !track_room(mut s)
+    let id=s.db.inbox[0].id
+    let _=agency.answer(mut s.db,id,"Today",115)
+    assert agency.claim(mut s.db,120)==first
+    agency.receive(mut s.db,first,2,agency.Reply {text:"Complete."},125)
+    assert !track_room(mut s)
+    let delivered=activity_by_id(s)
+    assert delivered.lookup(other)==.Some(NEW_RESULT)
+    assert delivered.lookup(10)==.Some(NEW_RESULT)
+    open_room(mut s,room)
+    assert track_room(mut s)
+    open_room(mut s,101)
+    assert track_room(mut s)
+    let seen=activity_by_id(s)
+    assert seen.lookup(room).is_none() && seen.lookup(other).is_none()
+    assert !s.rt.dirty
+}

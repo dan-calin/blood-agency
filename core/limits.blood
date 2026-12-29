@@ -1,0 +1,67 @@
+namespace agency
+
+// Persistent can opt into either fence independently. Zero is unbounded only
+// for this mode. Direct and Team keep their original upper bounds.
+pub fn model_limit(c:Settings,mode:str) -> u64 {
+    if mode=="persistent" { return c.calls }
+    let cap=if mode=="direct" { 5u64 } else { 12u64 }
+    if c.calls==0 { cap } else { std.num.min<u64>(c.calls,cap) }
+}
+
+pub fn run_minutes(c:Settings,mode:str) -> u64 {
+    if mode=="persistent" { return c.minutes }
+    if c.minutes==0 { 60u64 } else { std.num.min<u64>(c.minutes,60) }
+}
+
+priv fn apply_limits(mut run:Mission,c:Settings,at:u64) {
+    let calls=model_limit(c,run.mode)
+    let minutes=run_minutes(c,run.mode)
+    run.budget=if calls==0 { 0 } else { run.used+calls }
+    run.deadline=if minutes==0 { 0 } else { at+minutes*60000 }
+}
+
+priv fn expired(run:Mission,at:u64) -> bool {
+    run.deadline!=0 && at>=run.deadline
+}
+
+pub fn model_task(kind:str) -> bool {
+    kind!="browser" && !repo_task(kind)
+}
+
+pub fn call_usage(run:Mission) -> str {
+    if run.budget==0 { return count_label(run.used,"call") }
+    "${run.used}/${run.budget} calls"
+}
+
+pub fn mode_limits(c:Settings,mode:str) -> str {
+    let count=model_limit(c,mode)
+    let mins=run_minutes(c,mode)
+    if count==0 && mins==0 { return "No call or time limit" }
+    let calls=if count==0 { "No call limit" } else { count_label(count,"call") }
+    let duration=if mins==0 { "No time limit" } else { "$mins min" }
+    "$calls  ·  $duration"
+}
+
+pub fn persistent_limits(c:Settings) -> str {
+    if c.calls==0 && c.minutes==0 { return "Unlimited" }
+    let calls=count_label(c.calls,"call")
+    if c.minutes==0 { return calls.clone() }
+    let duration=if c.minutes%60==0 { "${c.minutes/60}h" } else { "${c.minutes}m" }
+    if c.calls==0 { return duration.clone() }
+    "$calls  ·  $duration"
+}
+
+// Let already-reserved responses and their tool work finish before asking
+// for another model call. A local operation may be queued behind this task.
+priv fn call_limit_reached(db:Store,m:u64) -> bool {
+    let run=db.missions[m]
+    run.budget!=0 && run.used>=run.budget
+}
+
+priv fn draining(db:Store,id:u64) -> bool {
+    for t in db.tasks {
+        if t.mission!=id { continue }
+        if t.status=="running" || (t.status=="queued" && !model_task(t.kind)) { return true }
+    }
+    false
+}

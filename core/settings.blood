@@ -1,0 +1,108 @@
+namespace agency
+
+pub fn configure_voice(mut db:Store,language:str,turbo:bool) -> Outcome {
+    if !voice_language_valid(language) { return problem("Choose Auto, Romanian or English.") }
+    db.settings.voice_language=language.clone()
+    db.settings.voice_turbo=turbo
+    ok(1)
+}
+
+pub fn preferred_language(c:Settings) -> str {
+    if c.voice_language.is_empty() { "auto" } else { c.voice_language.clone() }
+}
+
+pub fn set_option(mut db: Store, key: str, value: str) -> Outcome {
+    let n = number(value)
+    let enabled = value == "on" || value == "true"
+    if key=="voice-device" {
+        if value!="cpu" && value!="auto" { return problem("Choose auto or cpu.") }
+        db.settings.voice_cpu=value=="cpu"
+    } else if key=="voice-language" {
+        let turbo=db.settings.voice_turbo
+        return configure_voice(mut db,value,turbo)
+    } else if key=="voice-model" {
+        if value!="small" && value!="turbo" { return problem("Choose small or turbo.") }
+        let language=preferred_language(db.settings)
+        return configure_voice(mut db,language,value=="turbo")
+    } else if key == "parallel" {
+        if n < 1 || n > 8 { return problem("Parallel tasks must be between 1 and 8.") }
+        db.settings.parallel = n
+    } else if key == "calls" {
+        if value=="unlimited" || value=="off" { db.settings.calls=0;return ok(1) }
+        if n < 1 || n > 250 { return problem("Use 1–250 model calls or unlimited.") }
+        db.settings.calls = n
+    } else if key == "minutes" {
+        if value=="unlimited" || value=="off" { db.settings.minutes=0;return ok(1) }
+        if n < 1 || n > 1440 { return problem("Use 1–1,440 minutes or unlimited.") }
+        db.settings.minutes = n
+    } else if key == "idle-minutes" {
+        if n < 1 || n > 1440 { return problem("Use 1–1,440 minutes of provider inactivity.") }
+        db.settings.idle_minutes=n
+    } else if key == "retries" {
+        if n > 3 || n == 0 && value != "0" { return problem("Choose 0–3 retries.") }
+        db.settings.retries = n
+    } else if key == "default" {
+        let .Some(i) = find_provider(db, n) else { return problem("Unknown provider.") }
+        if !db.providers[i].enabled { return problem("Enable this provider first.") }
+        db.settings.default_provider = n
+    } else if key == "domains" {
+        if value.len() > 1000 { return problem("The domain list is too long.") }
+        if !value.trim().is_empty() {
+            for val in value.split(",") {
+                let d = lower(val.trim())
+                if d.is_empty() || !d.contains(".") || host_for("https://$d") != d || d.byte(d.len() - 1) < 'a' {
+                    return problem("Use comma-separated public domain names without a protocol, port or path.")
+                }
+            }
+        }
+        db.settings.domains = lower(value.trim())
+    } else {
+        if !enabled && value != "off" && value != "false" { return problem("Use on or off.") }
+        match key {
+            "welcome-motion" => db.settings.welcome_motion = enabled
+            "startup-motion" => db.settings.startup_motion = enabled
+            "delegation" => db.settings.delegation = enabled
+            "questions" => db.settings.questions = enabled
+            "recall" => db.settings.recall = enabled
+            "suggestions" => db.settings.suggestions = enabled
+            "drafts" => db.settings.drafts = enabled
+            "browser" => db.settings.browser = enabled
+            "notifications" => db.settings.notifications = enabled
+            "webhook" => db.settings.webhook = enabled
+            "auto-resume" => db.settings.auto_resume = enabled
+            "astra-roles" => db.settings.astra_roles = enabled
+            _ => return problem("Unknown preference.")
+        }
+    }
+    ok(1)
+}
+
+pub fn prepare_home(home: str) -> bool needs { std.sys.Fs } {
+    if home.trim().is_empty() { return false }
+    if std.sys.Fs.exists(home) ?? false { return true }
+    let parent = std.path.parent_in(std.path.host_flavor(), home) ?? "."
+    if !parent.is_empty() && (try std.sys.Fs.make_dir_all(parent)).is_err() { return false }
+    if (try std.sys.Fs.create_dir_mode(home, 448)).is_ok() { return true }
+    std.sys.Fs.exists(home) ?? false
+}
+
+pub fn available(p: Provider) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !p.enabled { return "Disabled" }
+    if p.kind == "codex" || p.kind == "claude" {
+        if locate(p.kind).is_empty() { return "Not installed" }
+        return "CLI found"
+    }
+    if locate("curl").is_empty() { return "Missing curl" }
+    if !endpoint_ok(p.endpoint, p.kind == "local") || p.model.is_empty() { return "Set up" }
+    if !p.key_env.is_empty() && (std.sys.Env.var(p.key_env) ?? "").is_empty() { return "Missing key" }
+    "Configured"
+}
+
+test "invalid budgets do not change the last known settings" {
+    let db = agency_store()
+    assert !set_option(mut db, "parallel", "400").error.is_empty()
+    assert db.settings.parallel == 3
+    assert set_option(mut db, "calls", "9").error.is_empty()
+    assert db.settings.calls == 9
+    assert !set_option(mut db, "domains", "localhost,https://example.org").error.is_empty()
+}

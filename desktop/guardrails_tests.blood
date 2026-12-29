@@ -1,0 +1,130 @@
+namespace studio
+
+test "activity reports the latest update for this run and fits above the composer" {
+    for width in [840.0f32,1320.0] {
+        let s=initial(agency.agency_store(),"qa",100)
+        let run=agency.send_message(mut s.db,101,102,"persistent","Write a plan",100)
+        let lead=agency.claim(mut s.db,120)
+        agency.receive(mut s.db,lead,1,agency.Reply {action:"delegate",tasks:[agency.Assignment {target:104,task:"Implement"}]},130)
+        agency.post(mut s.db,101,0,0,0,"system","Unrelated",120130)
+        s.now=120140
+        assert run.id!=0 && run_update(s,s.db.missions[0])=="0/2 tasks  ·  Updated 2m ago"
+        let scene=ui.Scene.open<Msg>(3000,width,720.0)
+        frame(mut scene,s)
+        let strip=work_area().child("chat").child("progress").child("status")
+        assert scene.rect_of(strip.child("update")).is_some()==(width>1000.0)
+        assert click_node(mut scene,mut s,strip.child("pause"))
+        assert s.db.missions[0].status=="paused"
+    }
+}
+
+test "the draft shows effective limits, keeps unsent input and opens settings without losing work" {
+    for width in [840.0f32,1090.0,1320.0] {
+        let s=initial(agency.agency_store(),"qa",100)
+        s.provider_status=["CLI found","CLI found","Configured","Disabled"]
+        let scene=ui.Scene.open<Msg>(3000,width,720.0)
+        let dock=work_area().child("chat").child("dock")
+        let details=dock.child("details")
+        frame(mut scene,s)
+        let .Some(title)=scene.rect_of(chrome().child("rail").child("shortcuts").child("new").child("title")) else { assert false;return }
+        assert title.h<=24.0
+        assert agency.mode_limits(s.db.settings,s.mode)=="12 calls  ·  60 min"
+        assert click_node(mut scene,mut s,dock.child("composer").child("message"))
+        input_event(mut scene,mut s,.Commit {text:"A unique unsent brief."})
+        assert s.draft=="A unique unsent brief."
+        let input=agency.picked("notes.txt",std.bytes.of_str("keep me"),false)
+        assert input.error.is_empty()
+        s.picks.push(move input)
+        tap(mut s,"starter",1)
+        assert s.draft=="A unique unsent brief." && s.picks.len()==1
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click_node(mut scene,mut s,details.child("budget"))
+        assert s.form.page=="limits" && !s.form.limit_calls && !s.form.limit_time && s.form.idle_minutes=="15"
+        let modal=ui.key("root").child("dialog").child("modal-limits")
+        assert click_node(mut scene,mut s,modal.child("body").child("policy").child("limit-calls"))
+        assert s.form.limit_calls
+        s.form.role="3"
+        s.form.idle_minutes="7"
+        assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+        assert s.db.settings.calls==3 && s.db.settings.minutes==0 && s.db.settings.idle_minutes==7
+        assert s.form.page.is_empty()
+        assert agency.mode_limits(s.db.settings,s.mode)=="3 calls  ·  60 min"
+        assert agency.mode_limits(s.db.settings,"persistent")=="3 calls  ·  No time limit"
+        assert click_node(mut scene,mut s,details.child("repo")) && s.form.page=="repo"
+        tap(mut s,"cancel",0)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click_node(mut scene,mut s,details.child("connection")) && s.page=="providers"
+        assert s.draft=="A unique unsent brief." && s.picks.len()==1
+        assert s.rt.test_provider==0 && s.db.missions.is_empty()
+    }
+}
+
+test "connection detection never counts as a live test and changing a provider clears its receipt" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.provider_status=["CLI found","Not installed","Configured","Disabled"]
+    assert connection_state(s,0)=="Not tested" && connection_state(s,1)=="Not installed"
+    assert connection_state(s,2)=="Not tested" && connection_state(s,3)=="Disabled"
+    s.rt.tests.insert(3,"Test passed")
+    assert connection_state(s,2)=="Test passed"
+    s.rt.probing=3
+    assert connection_state(s,2)=="Testing…"
+    tap(mut s,"form-provider",3)
+    tap(mut s,"save",0)
+    assert s.form.page=="provider" && !s.error.is_empty()
+    s.rt.probing=0
+    tap(mut s,"save",0)
+    assert s.form.page.is_empty() && connection_state(s,2)=="Not tested"
+    assert connection_state(s,0)=="Not tested"
+}
+
+test "persistent limit decisions have explicit scoped buttons and no default unlimited action" {
+    for remove in [false,true] {
+        let s=initial(agency.agency_store(),"qa",100)
+        s.db.settings.calls=1
+        let run=agency.send_message(mut s.db,101,102,"persistent","Test",100)
+        let lead=agency.claim(mut s.db,101)
+        agency.receive(mut s.db,lead,1,agency.Reply {action:"delegate",tasks:[agency.Assignment {target:104,task:"Implement"}]},102)
+        assert agency.claim(mut s.db,103)==0 && agency.pending(s.db)==1
+        s.now=110
+        tap(mut s,"reply-run",run.id)
+        assert s.form.page=="decision" && s.form.kind=="limit" && s.form.body.is_empty()
+        let scene=ui.Scene.open<Msg>(3000,840.0,580.0)
+        frame(mut scene,s)
+        let modal=ui.key("root").child("dialog").child("modal-decision")
+        assert scene.rect_of(modal.child("actions").child("save")).is_none()
+        assert click_node(mut scene,mut s,modal.child("actions").child("later"))
+        assert agency.pending(s.db)==1 && s.db.missions[0].used==1
+        tap(mut s,"reply-run",run.id)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click_node(mut scene,mut s,modal.child("body").child(if remove { "unlimited" } else { "extend" }))
+        assert s.form.page.is_empty() && agency.pending(s.db)==0
+        assert s.db.settings.calls==1 && s.db.missions[0].budget==(if remove { 0u64 } else { 2u64 })
+        assert s.db.missions[0].status=="active" && agency.valid_store(s.db)
+    }
+}
+
+test "a completed team exchange folds without hiding outcomes, warnings or later work" {
+    let s=board_fixture()
+    let before=std.json.encode(s.db)
+    let history=work_area().child("chat").child("history-101")
+    let blocks=chat_blocks(s.db,101,15)
+    let group=0u64
+    for part in blocks {
+        if part.last!=part.first { group=s.db.posts[part.first].id }
+    }
+    assert group!=0
+    let scene=ui.Scene.open<Msg>(3000,1320.0,920.0)
+    frame(mut scene,s)
+    assert scene.rect_of(history.child("post-$group")).is_none()
+    assert click_node(mut scene,mut s,history.child("updates-$group"))
+    assert scene.rect_of(history.child("post-$group")).is_some()
+    assert click_node(mut scene,mut s,history.child("updates-$group"))
+    assert scene.rect_of(history.child("post-$group")).is_none() && std.json.encode(s.db)==before
+    agency.post(mut s.db,101,128,0,0,"system","Warning",1400)
+    for i in 0..4u64 { agency.post(mut s.db,101,128,104,102,"handoff","Update",1420+i) }
+    let latest=chat_blocks(s.db,101,15)
+    for i in 0..5u64 { assert latest[i].last==latest[i].first }
+}

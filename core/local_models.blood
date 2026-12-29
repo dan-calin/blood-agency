@@ -1,0 +1,67 @@
+namespace agency
+
+// These IDs are only local UI hints. Never probe a port on startup or save a
+// catalog, use provider keys, follow redirects, or inherit a proxy here.
+pub struct LocalModels {
+    pub pending:bool=false
+    pub active:bool=false
+    pub endpoint:str=""
+    pub names:Vec<str>=[]
+    pub error:str=""
+}
+
+@derive(std.Json)
+priv struct ModelEntry { id:str="" }
+
+@derive(std.Json)
+priv struct ModelList { data:Vec<ModelEntry>=[] }
+
+pub fn local_model_index(endpoint:str) -> str {
+    let chat=endpoint.trim()
+    let suffix="/chat/completions"
+    if !endpoint_ok(chat,true) || !chat.ends_with(suffix) {return ""}
+    let base=chat[0..chat.len()-suffix.len()].clone()
+    "$base/models"
+}
+
+pub fn local_model_request(endpoint:str,cwd:str) -> Launch needs {std.sys.Env,std.sys.Fs} {
+    let url=local_model_index(endpoint)
+    if url.is_empty() {return blocked("Use a localhost or 127.0.0.1 URL ending in /chat/completions, or enter a model ID yourself.")}
+    let path=locate("curl")
+    if path.is_empty() {return blocked("Install curl to list and use local models.")}
+    let args:Vec<str>=["-q","--noproxy","*","--globoff","--silent","--fail","--no-location","--proto","=http,https",
+        "--max-filesize","524288","--connect-timeout","2","--max-time","4","--url",url.clone()]
+    Launch {command:command(path,cwd,move args,6),kind:"model-list",resume:endpoint.clone()}
+}
+
+pub fn local_model_result(status:u64,raw:str) -> LocalModels {
+    if status!=0 {
+        return LocalModels {error:if status==7 || status==28 {
+            "Cannot reach the server. Start it and check its port, then try again."
+        } else {"Cannot list models. Check the URL or enter the model ID yourself."}}
+    }
+    if raw.len()>524288 {return LocalModels {error:"Model list too large. Enter a model ID yourself."}}
+    let .Ok(payload)=try std.json.decode<ModelList>(raw) else {
+        return LocalModels {error:"The server returned an unexpected list. Enter a model ID yourself."}
+    }
+    let result=LocalModels {}
+    for entry in payload.data {
+        if !entry.id.is_empty() && model_ok(entry.id) && !result.names.contains(entry.id) {
+            result.names.push(entry.id.clone())
+        }
+        if result.names.len()==256 {break}
+    }
+    if result.names.is_empty() {result.error="No models found. Load a model on your server or enter its ID."}
+    move result
+}
+
+test "model discovery accepts only loopback chat URLs and usable IDs" {
+    assert local_model_index(LOCAL_CHAT)=="http://127.0.0.1:11434/v1/models"
+    assert local_model_index("https://localhost:1234/v1/chat/completions")=="https://localhost:1234/v1/models"
+    for url in ["https://example.org/v1/chat/completions","http://127.0.0.1.attacker.test/v1/chat/completions","http://localhost@host/v1/chat/completions","http://localhost:8/list","http://localhost:8/v1/chat/completions?x=1"] {
+        assert local_model_index(url).is_empty()
+    }
+    let response=local_model_result(0,r#"{"data":[{"id":"alpha","object":"model"},{"id":"alpha"},{"id":""},{"id":"-x"},{"id":"a\nb"},{"id":"beta:8b"}]}"#)
+    assert response.names==["alpha","beta:8b"] && response.error.is_empty()
+    assert !local_model_result(7,"").error.is_empty() && !local_model_result(0,"broken").error.is_empty()
+}

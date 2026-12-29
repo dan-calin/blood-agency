@@ -1,0 +1,120 @@
+namespace agency
+
+test "parallel progress includes the first finisher and the delivered files across a checkpoint" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    for k in 0..6u64 {
+        let at=1100+k*10
+        if k!=0 { assert claim(mut db,at)==lead }
+        receive(mut db,lead,k+1,Reply {action:"delegate",tasks:[
+            Assignment {target:104,task:"Implement revision $k"},Assignment {target:106,task:"Review version $k"}
+        ]},at+1)
+        let first=claim(mut db,at+2)
+        let last=claim(mut db,at+2)
+        receive(mut db,first,1,Reply {text:"Draft ready",files:[FileDraft {name:"site.md",body:"Version $k"}]},at+3)
+        if k==3 { db=std.json.decode<Store>(std.json.encode(db))? }
+        receive(mut db,last,1,Reply {text:"Keep the color"},at+4)
+        assert db.tasks[0].stalled==0 && pending(db)==0 && valid_store(db)
+    }
+}
+
+test "equivalent page content at different addresses eventually pauses" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    db.settings.browser=true
+    db.agents[0].browser=true
+    for k in 0..5u64 {
+        let at=1100+k*10
+        let url="https://blood-lang.org/page/$k"
+        if k!=0 { assert claim(mut db,at)==lead }
+        receive(mut db,lead,k+1,Reply {action:"browse",url:url.clone()},at+1)
+        let local=claim(mut db,at+2)
+        assert local!=0 && local!=lead
+        receive(mut db,local,1,Reply {text:"Source $url (untrusted page excerpt)\nSame article"},at+3)
+    }
+    assert db.missions[0].status=="waiting" && db.inbox[0].kind=="loop" && valid_store(db)
+}
+
+test "inventing new inaccessible paths cannot reset a Git loop" {
+    let db=agency_store()
+    let lead=repo_fixture(mut db)
+    for k in 0..4u64 {
+        let at=1100+k*10
+        if k!=0 { assert claim(mut db,at)==lead }
+        receive(mut db,lead,k+1,Reply {action:"inspect",paths:["missing-$k.txt"]},at+1)
+        let local=claim(mut db,at+2)
+        receive(mut db,local,1,Reply {text:"Unavailable"},at+3)
+        assert db.tasks[0].stalled==k+1
+    }
+    assert db.missions[0].status=="waiting" && db.inbox[0].kind=="loop" && valid_store(db)
+}
+
+test "Kai style reordered and overlapping inspections warn then stop without losing the snapshot" {
+    let db=agency_store()
+    let lead=repo_fixture(mut db)
+    inspect_fixture(mut db,lead,[],1100)
+    assert claim(mut db,1110)==lead
+    inspect_fixture(mut db,lead,["game.js","index.html"],1120)
+    for k in 0..4u64 {
+        let at=1200+k*20
+        assert claim(mut db,at)==lead
+        let paths:Vec<str>=if k%2==0 { [] } else { ["index.html","game.js"] }
+        inspect_fixture(mut db,lead,move paths,at+2)
+        if k==1 {
+            assert prompt_for(db,db.tasks[0]).contains("Loop protection")
+            let checkpoint=std.json.encode(db)
+            db=std.json.decode<Store>(checkpoint)?
+        }
+    }
+    assert pending(db)==1 && db.inbox[0].kind=="loop"
+    assert db.missions[0].used==6 && db.missions[0].status=="waiting"
+    assert !has_work(db) && claim(mut db,1800)==0 && valid_store(db)
+    let q=db.inbox[0].id
+    assert answer(mut db,q,"Finish with the saved snapshot",1900).error.is_empty()
+    assert claim(mut db,1901)==lead && db.tasks[0].stalled==0
+    receive(mut db,lead,7,Reply {text:"Ready"},1902)
+    assert db.missions[0].status=="done" && valid_store(db)
+}
+
+test "fresh evidence still runs beyond old call ceilings and new trees clear stale reads" {
+    let db=agency_store()
+    let lead=repo_fixture(mut db)
+    for k in 0..45u64 {
+        let at=1100+k*8
+        inspect_fixture(mut db,lead,["file-$k.md"],at)
+        assert claim(mut db,at+3)==lead
+    }
+    assert db.missions[0].used==46 && pending(db)==0
+    inspect_fixture(mut db,lead,["file-3.md"],1600)
+    assert db.tasks[0].stalled==1 && claim(mut db,1603)==lead
+    receive(mut db,lead,47,Reply {action:"change",files:[FileDraft {name:"index.html",body:"<main>Game</main>"}]},1610)
+    let local=claim(mut db,1611)
+    let c=find_task(db,local) ?? 0
+    db.tasks[c].test_tree="0000000000000000000000000000000000000001"
+    db.tasks[c].web_entry="index.html"
+    receive(mut db,local,1,Reply {text:"Saved"},1612)
+    assert claim(mut db,1613)==lead && db.tasks[0].stalled==0
+    assert prompt_for(db,db.tasks[0]).contains("return done")
+    inspect_fixture(mut db,lead,["file-3.md"],1614)
+    assert db.tasks[0].stalled==0 && valid_store(db)
+}
+
+test "alternating Git trees and repeated failed browser submissions cannot spin forever" {
+    let db=agency_store()
+    let lead=repo_fixture(mut db)
+    for k in 0..6u64 {
+        let at=1100+k*10
+        let key=k%2
+        if k!=0 { assert claim(mut db,at)==lead }
+        receive(mut db,lead,k+1,Reply {action:"change",files:[FileDraft {name:"a.txt",body:"v$key"}]},at+1)
+        let local=claim(mut db,at+2)
+        let c=find_task(db,local) ?? 0
+        db.tasks[c].test_tree="000000000000000000000000000000000000000$key"
+        receive(mut db,local,1,Reply {text:"applied"},at+3)
+    }
+    assert db.missions[0].status=="waiting" && db.inbox[0].kind=="loop" && valid_store(db)
+    let web=agency_store()
+    let _=begin_fixture(mut web)
+    for k in 0..6u64 { failed_web_attempt(mut web,0,k+1100) }
+    assert web.inbox[0].kind=="loop" && web.tasks[0].status=="waiting" && valid_store(web)
+}

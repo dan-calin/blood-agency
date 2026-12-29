@@ -1,0 +1,85 @@
+namespace agencyctl
+
+// Reject misspelled, missing and duplicate switches before acquiring a writer
+// lock. In particular, never let a bad --queue or --agent leak into a live call.
+priv fn argument_issue(args:Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    let op=args[0]
+    let count:u64=match op {
+        "recipients" | "local" | "group" | "direct" | "edit-agent" | "lead" | "provider" | "detach" | "checkout" |
+        "unlink" | "accept-note" | "forget" | "test" | "history" | "show" |
+        "archive-project" | "restore-project" | "archive-channel" | "restore-channel" |
+        "close-chat" | "reopen-chat" | "delete-department" | "pause" | "resume" | "stop" | "recall" |
+        "unqueue" | "retry-queued" | "transcribe" | "extract" | "open" => 1
+        "visual-review" | "rename-group" | "rename-room" | "rename-department" | "move-project" |
+        "project" | "department" | "repo" | "use" | "channel" | "autofill" | "skill" |
+        "note" | "topic" | "set" | "send" | "steer" | "steer-queued" | "answer" | "export" | "bundle" | "browser-checks" => 2
+        "connect" => 3
+        "link" | "agent" => 4
+        _ => 0
+    }
+    if args.len()<=count { return "Missing argument. Run agency help for usage." }
+    for index in 1..count+1 {
+        if args[index].starts_with("--") { return "Put the required arguments before options. Run agency help for usage." }
+    }
+    let options:Vec<str>=match op {
+        "tour" => ["--json"]
+        "local" => ["--endpoint","--default"]
+        "local-models" => ["--endpoint","--json"]
+        "recipients" => ["--agent","--mode","--attach","--json"]
+        "visual-review" => ["--consent"]
+        "project" => ["--empty","--brief","--preset"]
+        "delete-department" => ["--move-to"]
+        "rooms" => ["--closed","--archived","--json"]
+        "projects" => ["--archived","--json"]
+        "agent" | "edit-agent" => ["--name","--role","--instructions","--summary","--provider","--model","--effort","--skills","--browser","--web","--active","--department"]
+        "provider" => ["--model","--endpoint","--key-env","--enabled"]
+        "connect" => ["--key-env"]
+        "repo" => ["--developer","--checks"]
+        "send" => ["--mode","--agent","--queue","--attach"]
+        "steer" => ["--queue","--attach"]
+        "transcribe" => ["--language","--turbo","--small","--cpu"]
+        "chat" => ["--mode"]
+        "answer" | "resume" | "retry-queued" | "steer-queued" => ["--queue"]
+        "autofill" => ["--provider"]
+        "topic" => ["--kind"]
+        "note" => ["--topic"]
+        "test" | "test-alert" | "export" | "extract" | "bundle" | "open" => []
+        _ => if read_only(op) { ["--json"] } else { [] }
+    }
+    let i=count+1
+    if (op=="chat" || op=="direct" || op=="recall") && i<args.len() && !args[i].starts_with("--") { i+=1 }
+    let seen:Set<str>=[]
+    while i<args.len() {
+        let key=args[i]
+        if !options.contains(key) { return "Unknown option or extra argument. See agency help. Quote messages containing spaces." }
+        if !seen.insert(key.clone()) && key!="--attach" { return "Repeated option $key. Provide it once." }
+        i+=1
+        if key=="--default" || key=="--consent" { continue }
+        if key=="--queue" || key=="--empty" || key=="--json" || key=="--browser" || key=="--closed" || key=="--archived" || key=="--turbo" || key=="--small" || key=="--cpu" { continue }
+        if i>=args.len() || args[i].starts_with("--") { return "Missing value for $key." }
+        let value=args[i]
+        if key=="--choice" && value!="1" && value!="2" { return "Choose 1 or 2." }
+        if key=="--example" && value!="web" && value!="launch" { return "Choose launch or web." }
+        if key=="--out" && value.is_empty() { return "Choose an absolute ZIP path." }
+        if key=="--language" && value!="auto" && value!="ro" && value!="en" { return "Choose auto, ro or en." }
+        if (key=="--agent" || key=="--provider" || key=="--developer" || key=="--topic") && agency.number(value)==0 {
+            return "Use a positive numeric ID for $key."
+        }
+        if (key=="--department" || key=="--move-to") && agency.number(value)==0 && value!="0" { return "Use a numeric department ID." }
+        if key=="--preset" && !agency.preset_keys().contains(value) { return "Unknown team preset. Run agency presets." }
+        if (key=="--active" || key=="--web" || key=="--enabled") && value!="on" && value!="off" {
+            return "Use on or off for $key."
+        }
+        if key=="--mode" && !mode_ok(value) { return "Choose team, direct or persistent." }
+        i+=1
+    }
+    if seen.contains("--closed") && seen.contains("--archived") { return "Choose --closed or --archived, once." }
+    if op=="move-project" && agency.number(args[2])==0 { return "Choose an existing group ID." }
+    if op=="visual-review" && args[2]!="off" && agency.number(args[2])==0 { return "Choose a reviewer ID or off." }
+    if seen.contains("--turbo") && seen.contains("--small") { return "Choose --small or --turbo, once." }
+    if seen.contains("--browser") && seen.contains("--web") { return "Choose --browser or --web, once." }
+    if seen.contains("--preset") && seen.contains("--empty") { return "Choose --preset or --empty, once." }
+    if seen.contains("--instructions") && seen.contains("--summary") { return "Choose --instructions or --summary." }
+    ""
+}

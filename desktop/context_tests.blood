@@ -1,0 +1,169 @@
+namespace studio
+
+priv fn choose_context(mut s:State,key:str) -> bool {
+    let index=s.menu.items.len()
+    for i in 0..s.menu.items.len() { if s.menu.items[i].key==key { index=i;break } }
+    if index>=s.menu.items.len() { return false }
+    tap(mut s,"context-pick",index)
+    true
+}
+
+test "context overlay stays on screen and consumes keyboard and outside clicks" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,960.0,630.0)
+    s.draft="Keep this draft"
+    frame(mut scene,s)
+    open_context(mut s,"project",100,958.0,622.0)
+    scene.invalidate()
+    frame(mut scene,s)
+    let popup=ui.key("root").child("context").child("popup")
+    let .Some(rect)=scene.rect_of(popup) else { assert false;return }
+    assert rect.x>0.0 && rect.y>0.0 && rect.x+rect.w<960.0 && rect.y+rect.h<630.0
+    assert !s.menu.items.is_empty()
+    click_at(mut scene,mut s,50.0,90.0)
+    assert s.menu.items.is_empty() && s.form.page.is_empty() && s.draft=="Keep this draft"
+    open_context(mut s,"room",101,75.0,320.0)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,popup.child("options").child("action-1"))
+    assert s.menu.items.is_empty() && s.board_room && s.page=="board" && s.board_tab=="tasks"
+    open_context(mut s,"group",10,88.0,238.0)
+    scene.invalidate()
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.menu.items.is_empty() && s.page=="board" && s.room==101 && s.draft=="Keep this draft"
+    open_context(mut s,"project",100,88.0,290.0)
+    scene.invalidate()
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Down})
+    input_event(mut scene,mut s,.Key {key:.Down})
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.menu.items.is_empty() && s.board_tab=="runs" && !s.board_room && s.db.missions.is_empty()
+}
+
+test "right click actions target the clicked project without navigating until requested" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let p=agency.project_edit(mut s.db,0,10,"Second","Brief","mixed").id
+    s.draft="Studio only"
+    open_context(mut s,"project",p,50.0,250.0)
+    assert s.room==101 && choose_context(mut s,"pin") && s.rt.dirty
+    let ids:Vec<u64>=[100,p]
+    let order=pin_order(ids,s.db.settings.pins)
+    assert order[0]==1 && order[1]==0
+    open_context(mut s,"project",p,50.0,250.0)
+    assert choose_context(mut s,"move-project")
+    tap(mut s,"parent",0)
+    s.form.name="External"
+    tap(mut s,"save",0)
+    assert s.room==101 && s.db.projects[1].group!=10 && s.draft=="Studio only"
+    open_context(mut s,"project",p,50.0,250.0)
+    assert choose_context(mut s,"new-channel") && s.room==101
+    s.form.name="New channel"
+    tap(mut s,"save",0)
+    let id=s.room
+    assert s.project==p && s.draft.is_empty()
+    s.draft="Private plan"
+    open_context(mut s,"room",id,40.0,80.0)
+    assert choose_context(mut s,"rename-room") && s.form.name=="New channel"
+    s.form.name="Launch"
+    tap(mut s,"save",0)
+    assert s.db.rooms[current_room(s)].name=="Launch" && s.draft=="Private plan"
+    open_context(mut s,"room",id,40.0,80.0)
+    assert choose_context(mut s,"archive-channel") && s.form.page=="archive-channel" && s.room==id
+    tap(mut s,"save",0)
+    assert s.room!=id && archive_count(s)==1
+    open_context(mut s,"project",p,60.0,90.0)
+    assert choose_context(mut s,"archive-project")
+    tap(mut s,"save",0)
+    assert s.room==101 && s.draft=="Studio only"
+    tap(mut s,"form-archive",0)
+    tap(mut s,"restore-project",p)
+    assert s.project==p && s.room!=id
+    tap(mut s,"form-archive",0)
+    tap(mut s,"restore-channel",id)
+    assert s.room==id && s.draft=="Private plan" && archive_count(s)==0
+    let db=std.json.decode<agency.Store>(std.json.encode(s.db))?
+    assert agency.valid_store(db) && selected(db.settings.pins,p)
+}
+
+test "context actions cannot mutate a locked workspace or interrupt dictation" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.read_only=true
+    open_context(mut s,"project",100,75.0,180.0)
+    assert !choose_context(mut s,"pin") && !choose_context(mut s,"archive-project")
+    assert choose_context(mut s,"project-team") && s.page=="team"
+    s.read_only=false
+    s.voice=agency.Voice {phase:"listening"}
+    open_context(mut s,"group",10,100.0,100.0)
+    assert s.menu.items.is_empty() && s.voice.phase=="listening"
+}
+
+test "context commands on handoffs, task results and files keep the original task and run" {
+    let s=board_fixture()
+    let file=s.db.artifacts[0].id
+    open_context(mut s,"file",file,680.0,600.0)
+    assert choose_context(mut s,"file-path") && s.req=="file-path" && s.req_id==file
+    open_context(mut s,"file",file,680.0,600.0)
+    assert choose_context(mut s,"inspect-file") && s.side.file==file && s.side.task==132
+    open_context(mut s,"task",132,710.0,205.0)
+    assert choose_context(mut s,"copy-task") && s.req=="copy-task" && s.req_id==132
+    open_context(mut s,"task",132,710.0,205.0)
+    assert choose_context(mut s,"read-task") && s.form.page=="reader" && s.form.body=="Done"
+    tap(mut s,"cancel",0)
+    open_context(mut s,"task",132,710.0,205.0)
+    assert choose_context(mut s,"run") && s.run==128 && s.page=="run"
+    tap(mut s,"chat",0)
+    let other=agency.project_edit(mut s.db,0,10,"Other","","mixed").id
+    open_room(mut s,agency.room_for(s.db,other))
+    open_context(mut s,"file",file,20.0,200.0)
+    assert s.menu.items.is_empty()
+    assert agency.set_project_archived(mut s.db,100,true).id==100
+    assert !locate_work(mut s,file,true) && s.project==other
+    tap(mut s,"run",128)
+    assert s.run!=128 && s.page=="chat"
+    let copy=initial(move s.db,"qa",1200)
+    assert copy.project==other && copy.room==agency.room_for(copy.db,other)
+}
+
+test "View tasks scopes results to the chosen agent even when another task mentions their name" {
+    let s=board_fixture()
+    s.db.missions[0].goal="Ask Theo to review"
+    s.db.artifacts[0].name="@Mara.html"
+    open_context(mut s,"agent",104,810.0,300.0)
+    assert choose_context(mut s,"agent-tasks")
+    let hits=board_results(s)
+    assert hits.tasks==1 && hits.files==1 && hits.runs.len()==1
+    assert s.db.tasks[hits.runs[0].tasks[0]].id==132
+    open_context(mut s,"agent",102,810.0,260.0)
+    assert choose_context(mut s,"agent-tasks")
+    let lead=board_results(s)
+    assert lead.tasks==2 && lead.files==0
+    tap(mut s,"board-clear",0)
+    assert board_results(s).tasks==3
+}
+
+test "GPU Auto is independent of speech language, model and first-use state" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.voice_ok=true
+    s.has_gpu=true
+    s.has_turbo=true
+    s.page="settings"
+    tap(mut s,"form-voice",0)
+    let scene=ui.Scene.open<Msg>(2048,1240.0,790.0)
+    frame(mut scene,s)
+    let modal=ui.key("root").child("dialog").child("modal-voice")
+    let engine=modal.child("body").child("device")
+    assert click_node(mut scene,mut s,engine.child("cpu")) && s.form.cpu_only && !s.db.settings.voice_cpu
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.db.settings.voice_cpu && s.db.settings.voice_language=="auto" && !agency.voice_busy(s.voice)
+    tap(mut s,"form-voice",0)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,engine.child("auto")) && !s.form.cpu_only
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    tap(mut s,"chat",0)
+    tap(mut s,"dictate",0)
+    assert s.form.page.is_empty() && s.voice.phase=="start" && !s.voice.cpu_only && s.voice.language=="auto"
+    tap(mut s,"cancel",0)
+    assert s.db.missions.is_empty()
+}

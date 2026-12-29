@@ -1,0 +1,275 @@
+namespace studio
+
+// An owner-written long message is stored as a file. Read its verified
+// snapshot only once, outside rendering, including for pre-update workspaces.
+priv fn message_heading(raw:str) -> str {
+    let sample=agency.cut(raw,700)
+    for part in sample.split("\n") {
+        let line=part.trim().replace("**","").replace("\t"," ")
+        if line.is_empty() { continue }
+        if line.starts_with("# ") { line=line[2..line.len()].trim() }
+        // Earlier single-line editors replaced a paragraph break with two spaces.
+        if line.len()>100 && (try std.text.find(line,"  ")) is .Ok(gap) && gap>=16 {
+            return agency.compact(line[0..gap],135)
+        }
+        return agency.compact(line,135)
+    }
+    ""
+}
+
+priv fn index_message_titles(mut s:State) needs {std.sys.Fs} {
+    while s.title_index<s.db.posts.len() {
+        let i=s.title_index
+        s.title_index+=1
+        let p=s.db.posts[i]
+        if p.kind!="message" || p.files.is_empty() || has_caption(p) { continue }
+        let title=""
+        for f in p.files {
+            if f.owner_text {
+                let data=agency.attachment_data(s.rt.home,f)
+                if !data.is_empty() { title=message_heading(std.text.from_utf8_slice(data) ?? "") }
+                if !title.is_empty() { break }
+            }
+        }
+        if title.is_empty() { title=p.files[0].name.clone() }
+        s.run_titles.insert(p.mission,move title)
+    }
+}
+
+priv fn run_title(s:State,m:agency.Mission) -> str {
+    if s.run_titles.lookup(m.id) is .Some(title) { return title.clone() }
+    if m.goal=="See my message in Message.txt." || m.goal=="Review the attached files." {
+        for f in s.db.artifacts {
+            if agency.find_task(s.db,f.task) is .Some(t) && s.db.tasks[t].mission==m.id { return f.name.clone() }
+        }
+        return "Attached brief"
+    }
+    message_heading(m.goal)
+}
+
+priv fn task_title(s:State,m:agency.Mission,t:agency.Task) -> str {
+    if t.parent==0 { return run_title(s,m) }
+    message_heading(t.prompt)
+}
+
+priv fn file_matches(f:agency.Artifact,q:str) -> bool {
+    q.is_empty() || q=="${f.id}" || q=="#${f.id}" || agency.lower(f.name).contains(q)
+}
+
+priv fn number_query(q:str) -> u64 {
+    let raw=q.replace("task ","").replace("run ","").replace("#","").trim()
+    let n=agency.number(raw)
+    if n!=0 && "$n"==raw { n } else { 0 }
+}
+
+priv fn matches_task(s:State,m:agency.Mission,t:agency.Task,q:str) -> bool {
+    if q.is_empty() { return true }
+    let n=number_query(q)
+    if n!=0 { return t.id==n || m.id==n }
+    agency.lower(agency.name_of(s.db,t.agent)).contains(q) || agency.lower(t.kind).contains(q) ||
+        agency.lower(t.prompt).contains(q) || t.status==q || agency.lower(run_title(s,m)).contains(q)
+}
+
+priv struct BoardRun {
+    index:u64
+    tasks:Vec<u64>=[]
+    files:Vec<u64>=[]
+    done:u64=0
+    total:u64=0
+}
+
+priv struct BoardResults {
+    runs:Vec<BoardRun>=[]
+    tasks:u64=0
+    files:u64=0
+}
+
+priv fn board_results(s:State) -> BoardResults {
+    let q=agency.lower(s.board_filter.trim())
+    // An exact @name comes from the agent menu. Resolve it once, so
+    // references in a brief or a filename cannot impersonate an assignee.
+    let owner=if q.starts_with("@") {
+        for a in s.db.agents {
+            if a.project==s.project && agency.lower("@${a.name}")==q { break a.id }
+        } else { 0u64 }
+    } else { 0u64 }
+    // Join runs, tasks and artifacts once. Search the complete project before
+    // applying the display limit, with tasks that produced files listed first.
+    let results=BoardResults {}
+    let slots:Map<u64,u64>=[]
+    let rows:Vec<BoardRun>=[]
+    let rooms:Set<u64>=[]
+    for r in s.db.rooms {
+        if r.project==s.project && (!s.board_room || r.id==s.room) { let _=rooms.insert(r.id) }
+    }
+    for pass in 0..2u64 {
+        for j in 0..s.db.missions.len() {
+            let index=s.db.missions.len()-1-j
+            let m=s.db.missions[index]
+            if agency.terminal(m.status)!=(pass==1) || !rooms.contains(m.room) { continue }
+            slots.insert(m.id,rows.len())
+            rows.push(BoardRun {index})
+        }
+    }
+    let tasks:Map<u64,u64>=[]
+    let matches:Set<u64>=[]
+    for k in 0..s.db.tasks.len() {
+        let t=s.db.tasks[k]
+        let .Some(r)=slots.lookup(t.mission) else { continue }
+        tasks.insert(t.id,k)
+        rows[r].total+=1
+        if t.status=="done" { rows[r].done+=1 }
+        if (owner!=0 && t.agent==owner) || (owner==0 && matches_task(s,s.db.missions[rows[r].index],t,q)) {
+            let _=matches.insert(t.id)
+        }
+    }
+    let linked:Set<u64>=[]
+    for a in 0..s.db.artifacts.len() {
+        let f=s.db.artifacts[a]
+        let .Some(k)=tasks.lookup(f.task) else { continue }
+        if !matches.contains(f.task) && (owner!=0 || !file_matches(f,q)) { continue }
+        let .Some(r)=slots.lookup(s.db.tasks[k].mission) else { continue }
+        rows[r].files.push(a)
+        if linked.insert(f.task) { rows[r].tasks.push(k) }
+    }
+    for k in 0..s.db.tasks.len() {
+        let t=s.db.tasks[k]
+        if !matches.contains(t.id) || linked.contains(t.id) { continue }
+        if slots.lookup(t.mission) is .Some(r) { rows[r].tasks.push(k) }
+    }
+    let n=number_query(q)
+    for row in move rows {
+        if row.tasks.is_empty() && !q.is_empty() && n!=s.db.missions[row.index].id { continue }
+        results.tasks+=row.tasks.len()
+        results.files+=row.files.len()
+        results.runs.push(move row)
+    }
+    move results
+}
+
+priv fn board_tab(mut v:ui.View<Msg>,selected:str,key:str,title:str,n:u64) {
+    let on=selected==key
+    let bg=hover(mut v,if on { SOFT } else { 0 },7.0)
+    v.row(key,ui.Box {w:.Hug,h:.Fixed(32.0),align:.Center,gap:8.0,pad:ui.Insets.xy(10.0,0.0),style:bg}) { mut v =>
+        label(mut v,"title",title,13.5,if on { TEXT } else { SUB },ui.FACE_SEMIBOLD)
+        label(mut v,"count","$n",12.5,if on { ROSE } else { DIM },ui.FACE_MEDIUM)
+    }
+    v.on_click(act("board-$key"))
+    v.describe_click_label("Show $title")
+}
+
+priv fn task_row(s:State,mut v:ui.View<Msg>,m:agency.Mission,t:agency.Task,compact:bool) {
+    let chosen=s.side.task==t.id
+    let bg=hover(mut v,if chosen { PINK_BG } else { 0 },7.0)
+    v.row("task-${t.id}",ui.Box {h:.Fixed(if compact { 38.0 } else { 60.0 }),style:bg,align:.Center,gap:10.0,pad:ui.Insets.xy(8.0,0.0)}) { mut v =>
+        v.row("id",ui.Box {w:.Fixed(58.0)}) { mut v =>
+            label(mut v,"number","#${t.id}",13.0,if chosen { ROSE } else { SUB },ui.FACE_MEDIUM)
+        }
+        avatar(mut v,"avatar",avatar_for(s.db,t.agent),25.0)
+        v.row("owner",ui.Box {w:.Fixed(78.0)}) { mut v =>
+            label(mut v,"agent",agency.compact(agency.name_of(s.db,t.agent),9),13.5,TEXT,ui.FACE_MEDIUM)
+        }
+        v.col("summary",ui.Box {gap:3.0,justify:.Center}) { mut v =>
+            let title=if !t.result.is_empty() { reading_title(t.result,95) } else if t.parent==0 { run_title(s,m) } else { task_title(s,m,t) }
+            let st=style(mut v,13.0,if compact { MUTE } else { SUB },0)
+            v.text_box("title",title,.Fill,.Fixed(17.0),st)
+            if !compact { label(mut v,"context","Run #${m.id}  ·  ${t.kind}",12.0,DIM) }
+        }
+        badge(mut v,"state",t.status,status_color(t.status))
+        icon(mut v,"next","right",DIM)
+    }
+    v.on_click(act("inspect-task",t.id))
+    context_target(mut v,"task",t.id)
+    v.describe_click_label("Open task #${t.id}, ${agency.name_of(s.db,t.agent)}")
+}
+
+priv fn board_group(s:State,mut v:ui.View<Msg>,row:BoardRun) {
+    let m=s.db.missions[row.index]
+    let bg=panel(mut v,RAIL,11.0,LINE)
+    v.col("run-${m.id}",ui.Box {style:bg,pad:ui.Insets.xy(16.0,14.0),gap:10.0}) { mut v =>
+        v.row("header",ui.Box {align:.Center,gap:9.0}) { mut v =>
+            label(mut v,"id","Run #${m.id}",13.0,SUB,ui.FACE_SEMIBOLD)
+            badge(mut v,"status",if m.status=="done" { "Finished" } else { m.status.clone() },if m.status=="done" { SUB } else { status_color(m.status) })
+            if agency.find_room(s.db,m.room) is .Some(r) {
+                label(mut v,"room",agency.compact(s.db.rooms[r].name,13),12.5,MUTE)
+            }
+            label(mut v,"time",relative_time(s.now,m.started),12.5,DIM)
+            v.space()
+            label(mut v,"tasks","${row.done}/${row.total} tasks",12.5,MUTE)
+            label(mut v,"calls",agency.call_usage(m),12.5,MUTE)
+        }
+        let st=v.style(ui.Style {font:ui.Font.sized(16.0,ui.FACE_SEMIBOLD),color:.Some(col(TEXT))})
+        v.text_box("goal",run_title(s,m),.Fill,.Hug,st)
+        v.on_click(act("run",m.id))
+        context_target(mut v,"run",m.id)
+        v.describe_click_label("View run #${m.id}")
+        if !row.files.is_empty() {
+            v.col("files",ui.Box {gap:4.0}) { mut v =>
+                for j in 0..row.files.len() {
+                    if j==4 { button(mut v,"more","See all files",act("board-files")); break }
+                    delivery_link(s,mut v,s.db.artifacts[row.files[j]])
+                }
+            }
+        }
+        rule(mut v,"divide")
+        v.col("tasks",ui.Box {gap:1.0}) { mut v =>
+            for j in 0..row.tasks.len() {
+                if j>=6 { button(mut v,"more","View all ${row.total} tasks",act("run",m.id));break }
+                task_row(s,mut v,m,s.db.tasks[row.tasks[j]],true)
+            }
+        }
+        mission_controls(s,mut v,m,false)
+    }
+}
+
+priv fn board_page(s:State,mut v:ui.View<Msg>,width:f32) {
+    let hits=board_results(s)
+    let tab=s.board_tab
+    let count=if tab=="runs" { hits.runs.len() } else if tab=="tasks" { hits.tasks } else { hits.files }
+    let inset=if width<1000.0 { 18.0 } else { 28.0 }
+    v.col("board",ui.Box {h:.Fill,pad:ui.Insets.xy(inset,20.0),gap:14.0}) { mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:10.0}) { mut v =>
+            label(mut v,"title","Board",23.0,TEXT,ui.FACE_SEMIBOLD)
+            v.space()
+            board_tab(mut v,tab,"runs","Runs",hits.runs.len())
+            board_tab(mut v,tab,"tasks","Tasks",hits.tasks)
+            board_tab(mut v,tab,"files","Files",hits.files)
+        }
+        v.row("search",ui.Box {align:.Center,gap:9.0}) { mut v =>
+            input(mut v,"board-filter","Find a task, run, agent or file…",s.board_filter)
+            if s.board_filter.is_empty() { badge(mut v,"key","Ctrl F",MUTE,RAIL) }
+            else { icon_btn(mut v,"clear","close",act("board-clear"),MUTE,"Clear search") }
+            button(mut v,"scope",if s.board_room { "This chat" } else { "All chats" },act("board-scope"),s.board_room)
+        }
+        v.scroll("results-${s.project}-$tab",ui.Box {h:.Fill,gap:if tab=="runs" { 15.0 } else { 6.0 }}) { mut v =>
+            let shown:u64=0
+            for group in hits.runs {
+                if shown>=s.board_limit { break }
+                let m=s.db.missions[group.index]
+                if tab=="runs" { board_group(s,mut v,group);shown+=1 }
+                else if tab=="tasks" {
+                    for k in group.tasks {
+                        if shown>=s.board_limit { break }
+                        task_row(s,mut v,m,s.db.tasks[k],false)
+                        shown+=1
+                    }
+                } else {
+                    for k in group.files {
+                        if shown>=s.board_limit { break }
+                        delivery_link(s,mut v,s.db.artifacts[k])
+                        shown+=1
+                    }
+                }
+            }
+            if count==0 {
+                if !s.board_filter.is_empty() { empty(mut v,"matches","No matching $tab","Try a task number, agent name or filename.") }
+                else if tab=="files" { empty(mut v,"files","No files yet","Saved work from this project will appear here.") }
+                else {
+                    empty(mut v,"start","No $tab yet","Send your first brief to the team.","Go to chat","chat")
+                }
+            }
+            if shown<count { button(mut v,"more","Show more $tab",act("board-more")) }
+            gap(mut v,"bottom",10.0)
+        }
+    }
+}

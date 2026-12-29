@@ -1,0 +1,220 @@
+namespace studio
+
+// Desktop Blood fields edit one line. Use the same document history, shortcut
+// mapping and Unicode stepping for a bounded, vertically scrolling viewport.
+// Top and selection are byte offsets into the original, never into wrapped text.
+priv struct Writing {
+    page:str=""
+    id:u64=0
+    doc:ui.doc.Document=ui.doc.Document.new("",ui.doc.HistoryLimit {})
+    anchor:u64=0
+    caret:u64=0
+    top:u64=0
+    focused:bool=false
+    drag:bool=false
+    preedit:str=""
+    columns:u64=64
+    rows:u64=5
+}
+
+@derive(Copy)
+priv struct WritingLine { start:u64, end:u64, next:u64 }
+
+priv const WRITE_PAD:f32=11.0
+priv const WRITE_H:f32=22.0
+
+priv fn writing_limit(page:str) -> u64 {
+    match page {
+        "project" | "decision" => 6000
+        "agent" => 8000
+        "skill" => 65536
+        "note" => 4000
+        _ => agency.MAX_TEXT
+    }
+}
+
+priv fn writing_active(s:State) -> bool {
+    let w=s.writing
+    w.page==s.form.page && w.id==s.form.id && w.doc.text()==s.form.body
+}
+
+priv fn prepare_writing(mut s:State) {
+    if writing_active(s) { return }
+    s.writing=Writing {page:s.form.page.clone(),id:s.form.id,
+        doc:ui.doc.Document.new(s.form.body.clone(),ui.doc.HistoryLimit {edits:128,bytes:4_194_304})}
+}
+
+priv fn writing_line(raw:str,start:u64,columns:u64) -> WritingLine {
+    let at=start
+    let space=start
+    let cells=0u64
+    while at<raw.len() {
+        let b=raw.byte(at)
+        let after=ui.next_utf8_cluster(raw,at,raw.len())
+        if b==10 || b==13 { return WritingLine {start,end:at,next:after} }
+        cells+=if b==9 {4} else {1}
+        if cells>columns && at>start {
+            let edge=if space>start {space} else {at}
+            return WritingLine {start,end:edge,next:edge}
+        }
+        if b==32 || b==9 { space=after }
+        at=after
+    }
+    WritingLine {start,end:at,next:at}
+}
+
+priv fn writing_position(raw:str,line:WritingLine,column:u64) -> u64 {
+    let at=line.start
+    let cells=0u64
+    while at<line.end && cells<column {
+        cells+=if raw.byte(at)==9 {4} else {1}
+        at=ui.next_utf8_cluster(raw,at,line.end)
+    }
+    at
+}
+
+priv fn writing_column(raw:str,start:u64,to:u64) -> u64 {
+    let cells=0u64
+    let at=start
+    while at<to {
+        cells+=if raw.byte(at)==9 {4} else {1}
+        at=ui.next_utf8_cluster(raw,at,to)
+    }
+    cells
+}
+
+priv fn writing_previous(raw:str,top:u64,cols:u64) -> u64 {
+    if top==0 {return 0}
+    // A paste may be megabytes with no newline. Bound backward reflow too.
+    let begin=ui.prev_utf8_cluster(raw,0,top)
+    while begin>0 && top-begin<4096 && raw.byte(begin-1)!=10 && raw.byte(begin-1)!=13 {begin-=1}
+    begin=ui.doc.boundary(raw,begin,.Before)
+    while begin<top {
+        let line=writing_line(raw,begin,cols)
+        if line.next>=top || line.next==begin {break}
+        begin=line.next
+    }
+    begin
+}
+
+priv fn writing_contains(line:WritingLine,at:u64,n:u64) -> bool {
+    at>=line.start && (at<line.next || at==n && line.end==n)
+}
+
+priv fn writing_at(raw:str,top:u64,at:u64,cols:u64) -> WritingLine {
+    let start=top
+    if at<start || at-start>4096 {
+        start=at
+        while start>0 && at-start<4096 && raw.byte(start-1)!=10 && raw.byte(start-1)!=13 {start-=1}
+        start=ui.doc.boundary(raw,start,.Before)
+    }
+    let line=writing_line(raw,start,cols)
+    while !writing_contains(line,at,raw.len()) && line.next>start && line.next<=at {
+        start=line.next
+        line=writing_line(raw,start,cols)
+    }
+    line
+}
+
+priv fn reveal_writing(mut w:Writing,raw:str) {
+    if w.top>raw.len() || w.caret<w.top {w.top=writing_at(raw,w.top,w.caret,w.columns).start;return}
+    let at=w.top
+    for _ in 0..w.rows {
+        let line=writing_line(raw,at,w.columns)
+        if writing_contains(line,w.caret,raw.len()) {return}
+        at=line.next
+    }
+    if at<=w.caret && w.caret-at<=w.columns*4 {
+        w.top=writing_line(raw,w.top,w.columns).next
+        if writing_contains(writing_line(raw,at,w.columns),w.caret,raw.len()) {return}
+    }
+    w.top=writing_at(raw,at,w.caret,w.columns).start
+    for _ in 1..w.rows {
+        if w.top==0 {break}
+        w.top=writing_previous(raw,w.top,w.columns)
+    }
+}
+
+priv fn writing_select(mut w:Writing,raw:str,pos:u64,extend:bool) {
+    w.caret=pos
+    if !extend {w.anchor=pos}
+    reveal_writing(mut w,raw)
+}
+
+priv fn writing_apply(mut s:State,move action:ui.doc.Edit) {
+    if s.read_only {return}
+    let rev=s.writing.doc.rev()
+    let .Some(delta)=s.writing.doc.apply(rev,action) else {return}
+    s.form.body=s.writing.doc.to_str()
+    if delta.at<s.writing.top {s.writing.top=0}
+    let end=ui.doc.boundary(s.form.body,delta.at+delta.inserted_len,.After)
+    writing_select(mut s.writing,s.form.body,end,false)
+    s.error=""
+}
+
+priv fn writing_insert(mut s:State,text:str) {
+    if s.read_only {return}
+    let lo=std.num.min<u64>(s.writing.anchor,s.writing.caret)
+    let hi=std.num.max<u64>(s.writing.anchor,s.writing.caret)
+    if s.form.body.len()-(hi-lo)+text.len()>agency.MAX_TEXT || text.contains("\u{0}") {
+        s.error="Use up to 20 MB of UTF-8 text."
+        return
+    }
+    if s.form.body[lo..hi]==text {writing_select(mut s.writing,s.form.body,hi,false);return}
+    let target=ui.doc.Selection {anchor:lo,caret:hi}
+    writing_apply(mut s,.Replace {selection:target,text:text.clone()})
+}
+
+priv fn writing_shortcut(key:ui.KeyIn,mods:ui.Mods) -> ui.EditKey {
+    ui.edit_key_on(key,ui.Mods {cmd:mods.ctrl||mods.cmd,shift:mods.shift,opt:mods.opt},false)
+}
+
+priv fn writing_key(mut s:State,key:ui.KeyIn,mods:ui.Mods) {
+    if key is .Enter {writing_insert(mut s,"\n");return}
+    if key is .Space {writing_insert(mut s," ");return}
+    let caret=s.writing.caret
+    let anchor=s.writing.anchor
+    let cols=s.writing.columns
+    let size=s.form.body.len()
+    if key is .Up || key is .Down || key is .PageUp || key is .PageDown {
+        let line=writing_at(s.form.body,s.writing.top,caret,cols)
+        let column=writing_column(s.form.body,line.start,caret)
+        let down=key is .Down || key is .PageDown
+        let steps=if key is .PageUp || key is .PageDown {s.writing.rows} else {1u64}
+        let pos=caret
+        for _ in 0..steps {
+            if down && line.end==size {pos=size;break}
+            if !down && line.start==0 {pos=0;break}
+            let begin=if down {line.next} else {writing_previous(s.form.body,line.start,cols)}
+            line=writing_line(s.form.body,begin,cols)
+            pos=writing_position(s.form.body,line,column)
+        }
+        writing_select(mut s.writing,s.form.body,pos,mods.shift)
+        return
+    }
+    match writing_shortcut(key,mods) {
+        .Move {unit,right,extend} => {
+            let pos=if unit is .Line {
+                if mods.cmd || mods.ctrl {if right {size} else {0u64}}
+                else {
+                    let line=writing_at(s.form.body,s.writing.top,caret,cols)
+                    if right {line.end} else {line.start}
+                }
+            } else if !extend && anchor!=caret && unit is .Grapheme {
+                if right {std.num.max<u64>(caret,anchor)} else {std.num.min<u64>(caret,anchor)}
+            } else {ui.edit_step(s.form.body,0,size,caret,right,unit)}
+            writing_select(mut s.writing,s.form.body,pos,extend)
+        }
+        .Delete {unit,right} => {
+            if anchor==caret {s.writing.anchor=ui.edit_step(s.form.body,0,size,caret,right,unit)}
+            writing_insert(mut s,"")
+        }
+        .Undo => writing_apply(mut s,.Undo)
+        .Redo => writing_apply(mut s,.Redo)
+        .SelectAll => {s.writing.anchor=0;writing_select(mut s.writing,s.form.body,size,true)}
+        .Copy => s.req="writing-copy"
+        .Cut => s.req="writing-cut"
+        .Paste => s.req="writing-paste"
+        .Pass => {}
+    }
+}

@@ -1,0 +1,57 @@
+namespace studio
+
+priv const BREATH_NS:u64=6_000_000_000
+priv const WELCOME_SCALE:f32=2.41
+priv const WELCOME_WATER:Waterline=Waterline {mid:164.0,y:94.0,scale:0.79,depth:0.082}
+
+@derive(Copy)
+priv struct Breath {
+    top:f32
+    shine:f32
+    ripple:f32
+    cycle:f32
+}
+
+// Keep the icon whole. Only its height and reflected light change over
+// the cycle. The two rings lag the rise very slightly.
+priv fn breath_at(ns:u64) -> Breath {
+    let cycle=ui.Time.from_ns(ns).cycle_ns(BREATH_NS)
+    let angle=6.2831853*cycle
+    let phase=angle+0.18*std.f32.sin(angle)
+    Breath {
+        top:7.0-3.1*std.f32.sin(phase)
+        shine:0.44-0.19*std.f32.cos(phase+0.42)
+        ripple:std.f32.sin(phase-0.42)
+        cycle
+    }
+}
+
+priv fn welcome_drop(mut v:ui.View<Msg>,ns:u64,compact:bool) {
+    let b=breath_at(ns)
+    let factor=if compact { 0.60f32 } else { 1.0f32 }
+    let scale=WELCOME_SCALE*factor
+    let water=Waterline {
+        mid:WELCOME_WATER.mid*factor
+        y:WELCOME_WATER.y*factor
+        scale:WELCOME_WATER.scale*factor
+        depth:WELCOME_WATER.depth
+    }
+    v.row("welcome-drop",ui.Box.fixed(328.0*factor,108.0*factor)) { mut v =>
+        ripple(mut v,0.246+0.028*b.ripple,0.74-0.08*b.ripple,water)
+        ripple(mut v,0.447+0.042*b.ripple,0.46+0.06*b.ripple,water)
+        ripple(mut v,0.18+0.73*b.cycle,0.32*std.f32.sin(3.14159265*b.cycle),water)
+        // Resample at roughly two points per dot, even in a short window.
+        let step=if compact { 1.35f32 } else { 0.845f32 }
+        let half:u64=if compact { 8 } else { 13 }
+        let rows:u64=if compact { 22 } else { 35 }
+        for j in 0..rows {
+            let y=0.38+j.to_f32()*step
+            for i in 0..(half*2+1) {
+                let x=13.0+(i.to_f32()-half.to_f32())*step
+                if agency.blood_ink(x,y) {
+                    drop_pixel(mut v,water.mid+(x-13.0)*scale,b.top*factor+y*scale,x,y,0.89,b.shine,1.0)
+                }
+            }
+        }
+    }
+}

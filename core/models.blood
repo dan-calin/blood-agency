@@ -1,0 +1,139 @@
+namespace agency
+
+// Empty overrides inherit the connection. Keep the local model catalogue
+// out of the workspace. It is a UI hint, never a credential or permission.
+pub struct ModelChoice {
+    pub id:str
+    pub efforts:Vec<str>=[]
+}
+
+pub fn effort_levels(kind:str) -> Vec<str> {
+    match kind {
+        "codex"=>["low","medium","high","xhigh","max","ultra","persistent","minimal","none"]
+        "claude"=>["low","medium","high","xhigh","max"]
+        _=>["low","medium","high","xhigh","minimal","none"]
+    }
+}
+
+priv fn model_ok(name:str) -> bool {
+    if name.len()>130 || name.starts_with("-") || name.trim()!=name { return false }
+    for i in 0..name.len() {
+        if name.byte(i)<32 || name.byte(i)==127 { return false }
+    }
+    true
+}
+
+pub fn model_issue(kind:str,model:str,effort:str) -> str {
+    if !model_ok(model) { return "Use a model ID up to 130 bytes without control characters or a leading dash." }
+    if !effort.is_empty() && !effort_levels(kind).contains(effort) { return "Choose a supported effort level for this provider." }
+    if kind=="claude" && !effort.is_empty() && lower(model).contains("haiku") { return "Use default effort for Haiku." }
+    ""
+}
+
+priv fn codex_choices(raw:str) -> Vec<ModelChoice> {
+    let result:Vec<ModelChoice>=[]
+    let .Ok(models)=try std.json.Cursor.new(raw).field("models") else { return result }
+    let list=models
+    let seen:Set<str>=[]
+    let allowed=effort_levels("codex")
+    while result.len()<100 {
+        let .Some(item)=list.next_elem() ?? .None else { break }
+        let id=field_text(item,"slug")
+        if id.is_empty() || !model_ok(id) || field_text(item,"visibility")!="list" || !seen.insert(id.clone()) { continue }
+        let options:Vec<str>=[]
+        if (try item.field("supported_reasoning_levels")) is .Ok(values) {
+            let levels=values
+            while options.len()<allowed.len() {
+                let .Some(level)=levels.next_elem() ?? .None else { break }
+                let effort=field_text(level,"effort")
+                if allowed.contains(effort) && !options.contains(effort) { options.push(move effort) }
+            }
+        }
+        result.push(ModelChoice {id:move id,efforts:move options})
+    }
+    move result
+}
+
+pub fn codex_catalog() -> Vec<ModelChoice> needs {std.sys.Env,std.sys.Fs} {
+    let user=std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    let base=std.sys.Env.var("CODEX_HOME") ?? std.path.join(user,".codex")
+    if base.is_empty() || !std.path.is_abs_in(std.path.host_flavor(),base) { return [] }
+    let .Ok(data)=try std.sys.Fs.read_regular_bounded(std.path.join(base,"models_cache.json"),8388608) else { return [] }
+    codex_choices(data.to_str() ?? "")
+}
+
+pub fn provider_model(provider:Provider,override_id:str) -> str {
+    if override_id.is_empty() { provider.model.clone() } else { override_id.clone() }
+}
+
+pub const ASTRA:str="gpt-6.3-astra"
+
+pub fn offers_astra(choices:Vec<ModelChoice>) -> bool {
+    for m in choices {
+        if m.id==ASTRA && m.efforts.contains("high") && m.efforts.contains("medium") && m.efforts.contains("low") { return true }
+    }
+    false
+}
+
+pub struct Inference {
+    pub model:str=""
+    pub effort:str=""
+}
+
+// Match short role names as words, including UI/UX, but never "Linux".
+priv fn design_title(name:str) -> bool {
+    if name.len()<2 { return false }
+    for i in 0..(name.len()-1) {
+        if name.byte(i)!=117 || (name.byte(i+1)!=105 && name.byte(i+1)!=120) { continue }
+        if i>0 && name.byte(i-1)>=97 && name.byte(i-1)<=122 { continue }
+        let end=i+2
+        if end<name.len() && name.byte(end)>=97 && name.byte(end)<=122 { continue }
+        return true
+    }
+    false
+}
+
+// A connected developer can be a solo director. QA and technical art may
+// carry an engineering skill without owning the implementation.
+pub fn role_effort(role:str,developer:bool,skills:Vec<u64>) -> str {
+    if developer { return "high" }
+    let name=lower(role)
+    if design_title(name) { return "high" }
+    for title in ["user experience","product design","design lead","interaction design","technical artist"] {
+        if name.contains(title) { return "high" }
+    }
+    for title in ["research","analyst","qa","tester","test engineer","testing","quality","designer","artist","cercet"] {
+        if name.contains(title) { return "medium" }
+    }
+    for title in ["developer","engineer","programmer","architect","coding","coder","software","dezvoltator","programator","arhitect"] {
+        if name.contains(title) { return "high" }
+    }
+    for title in ["copy editor","copywriter","proofread","assistant","summar","transcri","formatter","clerical","data entry","asistent"] {
+        if name.contains(title) { return "low" }
+    }
+    if skills.contains(12) { "high" } else { "medium" }
+}
+
+pub fn inference(c:Settings,p:Provider,a:Agent,developer:u64) -> Inference {
+    let choice=Inference {model:provider_model(p,a.model),effort:a.effort.clone()}
+    if c.astra_roles && p.kind=="codex" && (choice.model.is_empty() || choice.model==ASTRA) {
+        choice.model=ASTRA
+        if choice.effort.is_empty() {
+            choice.effort=role_effort(a.role,developer!=0 && a.id==developer,a.skills)
+        }
+    }
+    move choice
+}
+
+pub fn agent_inference(db:Store,a:Agent) -> Inference {
+    let .Some(i)=find_provider(db,a.provider) else { return Inference {} }
+    let .Some(p)=find_project(db,a.project) else { return Inference {} }
+    inference(db.settings,db.providers[i],a,db.projects[p].developer)
+}
+
+pub fn switch_provider(mut a:Agent,provider:u64) {
+    if a.provider==provider { return }
+    a.provider=provider
+    a.model=""
+    a.effort=""
+}

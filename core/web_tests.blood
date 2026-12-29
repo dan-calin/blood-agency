@@ -1,0 +1,67 @@
+namespace agency
+
+test "entry detection prefers the real app and rejects traversal and test fixtures" {
+    assert choose_html(["docs/index.html","tests/index.html","test/index.html","index.html.exe","../index.html","c:/tmp/index.html"]).is_empty()
+    assert choose_html(["landing.html","web/index.html","index.html"])=="index.html"
+    assert choose_html(["readme.md","app/index.html"])=="app/index.html"
+    assert choose_html(["MyGame.HTM"])=="MyGame.HTM"
+    assert !html_file("file://invalid.html") && !html_file("C:\\game.html")
+    assert !exportable(".env.production") && !exportable("src/.git/config") && !exportable("src/keys.pem")
+    assert exportable("data/notes with spaces.txt")
+}
+
+test "browser policy defaults on in old projects and is captured at run creation" {
+    let db=agency_store()
+    let legacy=std.json.decode<Project>(r#"{"id":100,"group":10,"name":"Studio"}"#)?
+    assert legacy.web_checks && db.projects[0].web_checks
+    assert !web_policy(mut db,100,"perhaps").error.is_empty()
+    assert web_policy(mut db,100,"off").error.is_empty()
+    let task=begin_fixture(mut db)
+    assert web_policy(mut db,100,"on").error.is_empty()
+    assert !db.missions[0].web_checks
+    receive(mut db,task,1,Reply {text:"A file",files:[FileDraft {name:"Atlas.html",body:"<main>Example</main>"}]},1190)
+    assert db.missions[0].status=="done" && db.artifacts.len()==1
+    assert db.artifacts[0].verified=="Text only"
+    let _=start(mut db,101,102,"team","Another file",2100)
+    let second=claim(mut db,2110)
+    assert db.missions[1].web_checks
+    receive(mut db,second,1,Reply {text:"Tested in a browser",files:[FileDraft {name:"Atlas.html",body:"<main>Example</main>"}]},2120)
+    assert db.missions[1].status=="waiting" && db.inbox[0].kind=="verification"
+    assert db.artifacts.len()==1 && valid_store(db)
+}
+
+test "a Git tool receipt may unblock the developer but cannot substitute for browser evidence" {
+    let db=agency_store()
+    let path=if std.os.target() is .Windows { "C:\\src\\sample" } else { "/src/sample" }
+    assert attach_repo(mut db,100,path,104,"git").error.is_empty()
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"delegate",tasks:[Assignment {target:104,task:"Build a browser game"}]},1010)
+    let dev=claim(mut db,1020)
+    receive(mut db,dev,1,Reply {action:"change",files:[FileDraft {name:"index.html",body:"<canvas></canvas>"}]},1030)
+    let change=claim(mut db,1040)
+    db.tasks[2].web_entry="index.html"
+    db.missions[0].verification="Passed · Git diff check"
+    receive(mut db,change,1,Reply {text:"Checked"},1050)
+    assert db.tasks[2].status=="done" && claim(mut db,1060)==dev
+    assert needs_web_receipt(db,0,0,Reply {text:"Ready"})
+    assert needs_web_receipt(db,0,1,Reply {text:"Ready"})
+    db.tasks[2].web_result="Failed · no visible content"
+    assert needs_web_receipt(db,0,0,Reply {text:"Ready"})
+    db.tasks[2].web_result="Passed · desktop and mobile"
+    assert !needs_web_receipt(db,0,1,Reply {text:"Ready"})
+    receive(mut db,dev,2,Reply {text:"Delivered"},1070)
+    assert claim(mut db,1080)==lead
+    assert prompt_for(db,db.tasks[0]).contains("Passed · desktop and mobile")
+    receive(mut db,lead,2,Reply {text:"Ready"},1090)
+    assert db.missions[0].status=="done" && valid_store(db)
+}
+
+test "declining to resubmit a failed HTML delivery cannot certify a text result" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    db.tasks[0].web_entry="Play.html"
+    db.tasks[0].web_result="Failed · script error"
+    receive(mut db,lead,1,Reply {text:"Claims to have passed"},1080)
+    assert db.inbox.len()==1 && db.inbox[0].kind=="verification" && db.missions[0].status=="waiting"
+    assert db.missions[0].result.is_empty() && valid_store(db)
+}

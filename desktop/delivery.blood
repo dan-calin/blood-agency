@@ -1,0 +1,212 @@
+namespace studio
+
+// The controls bind to the saved artifact, never to a path in an agent reply.
+priv fn delivery_action(mut s:State,key:str,id:u64) -> bool {
+    if key=="app-desktop" || key=="app-mobile" {
+        if s.side.app {
+            s.side.mobile=key=="app-mobile"
+            s.req="load-delivery"
+            s.req_id=s.side.file
+        }
+        return true
+    }
+    if key=="diff-page" {
+        if s.side.changes { s.side.diff_page=id }
+        return true
+    }
+    if key!="app-preview" && key!="app-open" && key!="app-download" && key!="app-diff" { return false }
+    let .Some(i)=agency.find_artifact(s.db,id) else { return true }
+    let f=s.db.artifacts[i]
+    if !can_inspect(s,f.task) { return true }
+    let patch=agency.project_patch(s.db,f)
+    if key=="app-diff" && !patch { return true }
+    if (!patch || key=="app-open" || key=="app-preview") && agency.web_entry(s.db,f).is_empty() { return true }
+    if key=="app-open" { s.open_app=id;return true }
+    s.req_id=id
+    if key=="app-download" { s.req=key.clone();return true }
+    s.form=Form {}
+    s.side=Inspector {task:f.task,file:id,wide:s.side.wide,app:key=="app-preview",changes:key=="app-diff"}
+    s.req="load-delivery"
+    true
+}
+
+priv fn download_project(mut s:State) needs {ui.desktop.Host,std.sys.Fs,std.sys.Process,std.sys.Env} {
+    let .Some(i)=agency.find_artifact(s.db,s.req_id) else { return }
+    let file=s.db.artifacts[i]
+    if !can_inspect(s,file.task) { return }
+    let .Some(t)=agency.find_task(s.db,file.task) else { return }
+    let run=s.db.tasks[t].mission
+    let dest=""
+    if std.os.target() is .Linux {
+        let home=std.sys.Env.var("HOME") ?? ""
+        let dir=if home.is_empty() { std.path.join(s.rt.home,"exports") } else { std.path.join(home,"Downloads") }
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { s.error="Cannot access the Downloads folder.";return }
+        dest=std.path.join(dir,"project-$run-${s.now}.zip")
+    } else {
+        let picked=ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title:.Some("Download project"),default_name:.Some("project-$run.zip"),allowed_extensions:["zip"] }) ?? .None
+        let .Some(chosen)=move picked else { return }
+        dest=move chosen
+        if !agency.lower(dest).ends_with(".zip") { dest.push(".zip") }
+    }
+    let issue=agency.project_zip(s.rt.home,s.db,file.id,dest)
+    if !issue.is_empty() { s.error=move issue }
+    else { s.info="Project saved to $dest" }
+}
+
+priv fn web_status(db:agency.Store,file:agency.Artifact) -> str {
+    let .Some(t)=agency.find_task(db,file.task) else { return "" }
+    let step=db.tasks[t]
+    let .Some(m)=agency.find_mission(db,step.mission) else { return "" }
+    if !db.missions[m].web_checks { return "Browser checks off" }
+    if step.web_entry!=agency.web_entry(db,file) || step.web_result.is_empty() { return "No browser check recorded" }
+    if step.web_result.starts_with("Passed") {
+        if step.web_result.contains("smoke checks only") { return "Desktop + mobile · Smoke checks passed" }
+        return "Desktop + mobile · Scenario passed"
+    }
+    if step.web_result.starts_with("Failed") { return "Browser check failed" }
+    if step.web_result.starts_with("Checking") { return "Testing in browser…" }
+    "Browser unavailable"
+}
+
+priv fn project_controls(s:State,mut v:ui.View<Msg>,file:agency.Artifact,entry:str,patch:bool) {
+    let .Some(t)=agency.find_task(s.db,file.task) else { return }
+    let task=s.db.tasks[t]
+    let web=!entry.is_empty()
+    let narrow=chat_links(s,[],0,v.width()).width<480.0
+    let st=panel(mut v,RAIL,11.0,if s.side.file==file.id { 0x424f60 } else { LINE })
+    v.col("project-${file.id}",ui.Box {style:st,max_w:580.0,pad:ui.Insets.all(13.0),gap:11.0}) { mut v =>
+        v.row("title",ui.Box {align:.Center,gap:10.0}) { mut v =>
+            let bg=panel(mut v,SOFT,8.0)
+            v.row("type",ui.Box {style:bg,w:.Fixed(36.0),h:.Fixed(36.0),align:.Center,justify:.Center}) { mut v =>
+                icon(mut v,"icon",if web { "browser" } else { "code" },if web { LINK } else { SUB })
+            }
+            v.col("labels",ui.Box {gap:2.0}) { mut v =>
+                let title=if web { agency.compact(entry,36) } else { "Project files" }
+                label(mut v,"name",title,15.0,TEXT,ui.FACE_SEMIBOLD)
+                label(mut v,"meta","${agency.compact(agency.name_of(s.db,task.agent),15)}  ·  Task #${task.id}  ·  Run #${task.mission}",12.0,MUTE)
+            }
+            v.space()
+            if patch {
+                button(mut v,"patch",file.name,act("inspect-file",file.id))
+            } else { button(mut v,"source","View source",act("inspect-file",file.id)) }
+        }
+        if web {
+            let status=web_status(s.db,file)
+            let ink=if status.ends_with("passed") { GREEN } else if status.contains("failed") { ROSE } else { MUTE }
+            v.row("verification",ui.Box {align:.Center,gap:7.0}) { mut v =>
+                icon(mut v,"test","shield",ink)
+                label(mut v,"status",status,12.5,ink,ui.FACE_MEDIUM)
+            }
+            if !task.visual_result.is_empty() {
+                paragraph(mut v,"visual","Design · ${agency.compact(task.visual_result,152)}",12.5,if task.visual_result.starts_with("Visual review passed") { GREEN } else { AMBER })
+            }
+        }
+        v.row("actions",ui.Box {align:.Center,gap:7.0}) { mut v =>
+            if web {
+                button(mut v,"open","Open app",act("app-open",file.id),true)
+                button(mut v,"preview","Preview",act("app-preview",file.id))
+            }
+            if !web || !narrow || !patch {
+                button(mut v,"download","Download project",act("app-download",file.id),!web)
+                if patch { button(mut v,"changes","View changes",act("app-diff",file.id)) }
+            }
+        }
+        if web && narrow && patch {
+            v.row("more",ui.Box {align:.Center,gap:7.0}) { mut v =>
+                button(mut v,"download","Download project",act("app-download",file.id))
+                button(mut v,"changes","View changes",act("app-diff",file.id))
+            }
+        }
+    }
+}
+
+priv fn app_panel(s:State,mut v:ui.View<Msg>,file:agency.Artifact,width:f32) {
+    let state=s.side
+    let id=file.id
+    let entry=agency.web_entry(s.db,file)
+    v.row("where",ui.Box {gap:7.0,align:.Center}) { mut v =>
+        task_button(mut v,"task",file.task)
+        v.space()
+        button(mut v,"open","Open app",act("app-open",id),true)
+        button(mut v,"download","Download project",act("app-download",id))
+    }
+    v.row("size",ui.Box {align:.Center,gap:7.0}) { mut v =>
+        button(mut v,"desktop","Desktop",act("app-desktop"),!state.mobile)
+        button(mut v,"mobile","Mobile",act("app-mobile"),state.mobile)
+        v.space()
+        if agency.project_patch(s.db,file) { button(mut v,"changes","View changes",act("app-diff",id)) }
+        else { button(mut v,"source","View source",act("inspect-file",id)) }
+    }
+    v.scroll("app-$id-${state.mobile}",ui.Box {h:.Fill,gap:12.0}) { mut v =>
+        html_panel(s,mut v,width)
+        let status=web_status(s.db,file)
+        if agency.find_task(s.db,file.task) is .Some(t) && s.db.tasks[t].web_entry==entry && !s.db.tasks[t].web_result.is_empty() {
+            status=s.db.tasks[t].web_result.clone()
+        }
+        paragraph(mut v,"status",status,13.0,if status.starts_with("Passed") { GREEN } else if status.starts_with("Failed") { ROSE } else { MUTE })
+        if !state.path.is_empty() {
+            rule(mut v,"line")
+            label(mut v,"folder-label",if agency.project_patch(s.db,file) { "Isolated copy" } else { "Saved file" },13.5,SUB,ui.FACE_MEDIUM)
+            paragraph(mut v,"path",state.path,12.5,MUTE)
+            v.row("controls",ui.Box {align:.Center,gap:7.0}) { mut v =>
+                button(mut v,"path","Copy path",act("side-path"))
+                button(mut v,"folder","Show in folder",act("side-folder"))
+            }
+        }
+        if !state.warning.is_empty() { paragraph(mut v,"issue",state.warning,12.5,AMBER) }
+        if !state.notice.is_empty() { paragraph(mut v,"notice",state.notice,12.5,SUB) }
+    }
+}
+
+// Use a bounded page of lines so long generated diffs remain navigable within
+// the native scene's node budget. Source and clipboard retain the full patch.
+priv fn changes_panel(s:State,mut v:ui.View<Msg>,file:agency.Artifact) {
+    let lines=file.body.lines()
+    let count:u64=0
+    let added:u64=0
+    let removed:u64=0
+    for line in lines {
+        if line.starts_with("diff --git ") { count+=1 }
+        if line.starts_with("+") && !line.starts_with("+++ ") { added+=1 }
+        if line.starts_with("-") && !line.starts_with("--- ") { removed+=1 }
+    }
+    v.row("stats",ui.Box {gap:9.0,align:.Center}) { mut v =>
+        label(mut v,"files",if count==1 { "1 changed file" } else { "$count changed files" },14.0,TEXT,ui.FACE_SEMIBOLD)
+        label(mut v,"added","+$added",13.5,GREEN)
+        label(mut v,"removed","−$removed",13.5,ROSE)
+        v.space()
+        button(mut v,"patch","View patch",act("inspect-file",file.id))
+    }
+    v.row("tools",ui.Box {gap:7.0,align:.Center}) { mut v =>
+        task_button(mut v,"task",file.task)
+        v.space()
+        if !agency.web_entry(s.db,file).is_empty() { button(mut v,"preview","Preview",act("app-preview",file.id)) }
+        button(mut v,"download","Download project",act("app-download",file.id))
+    }
+    let page=s.side.diff_page
+    let limit:u64=120
+    let pages=std.num.max<u64>(1,(lines.len()+limit-1)/limit)
+    if pages>1 {
+        v.row("nav",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            if page>0 { button(mut v,"prev","Previous",act("diff-page",page-1)) }
+            v.space()
+            label(mut v,"page","${page+1} / $pages",13.0,MUTE)
+            v.space()
+            if page+1<pages { button(mut v,"next","Next",act("diff-page",page+1)) }
+        }
+    }
+    let bg=panel(mut v,BG,8.0,LINE)
+    v.scroll("changes-${file.id}-$page",ui.Box {style:bg,pad:ui.Insets.all(10.0),h:.Fill,gap:1.0}) { mut v =>
+        let start=std.num.min<u64>(page,pages-1)*limit
+        for k in start..std.num.min<u64>(lines.len(),start+limit) {
+            let line=lines[k]
+            let heading=line.starts_with("diff --git ")
+            let ink=if heading { TEXT } else if line.starts_with("+") { GREEN } else if line.starts_with("-") { ROSE } else if line.starts_with("@@") { LINK } else { MUTE }
+            if heading && k!=start { gap(mut v,"gap-$k",12.0) }
+            let ts=v.style(ui.Style {color:.Some(col(ink)),font:ui.Font {line_height:19.0,..ui.Font.sized(13.0,ui.FACE_MONO)}})
+            if line.is_empty() { gap(mut v,"blank-$k",15.0) }
+            else { v.text_box("diff-$k",agency.cut(line,1500),.Fill,.Hug,ts) }
+        }
+    }
+}

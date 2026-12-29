@@ -1,0 +1,63 @@
+namespace agency
+
+@derive(std.Json)
+pub struct SkillSource {
+    pub name: str
+    pub origin: str
+    pub path: str
+}
+
+// Discovery is explicit and shallow. Names are read from the directory. Text is
+// only loaded after the owner chooses a document to review.
+priv fn scan_skills(mut found: Vec<SkillSource>, root: str, origin: str) needs { std.sys.Fs } {
+    let entries=std.sys.Fs.list(root) ?? []
+    for entry in entries {
+        if found.len()>=600 { break }
+        if !(entry.kind is .Dir) || entry.name.starts_with(".") { continue }
+        let file=std.path.join(std.path.join(root,entry.name),"SKILL.md")
+        let .Ok(info)=try std.sys.Fs.stat(file) else { continue }
+        if !(info.kind is .File) { continue }
+        let duplicate=false
+        for item in found { if item.name==entry.name { duplicate=true;break } }
+        if !duplicate { found.push(SkillSource { name:entry.name.clone(),origin:origin.clone(),path:move file }) }
+    }
+}
+
+pub fn discover_skills() -> Vec<SkillSource> needs { std.sys.Fs,std.sys.Env } {
+    let root=std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    let result:Vec<SkillSource>=[]
+    if !root.is_empty() {
+        scan_skills(mut result,std.path.join(root,".agents/skills"),"Agents")
+        scan_skills(mut result,std.path.join(root,".codex/skills"),"Codex")
+        scan_skills(mut result,std.path.join(root,".claude/skills"),"Claude")
+    }
+    move result
+}
+
+pub fn read_skill(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded(path,65536) else { return "" }
+    let text=bytes.to_str() ?? ""
+    if text.contains("\u{0}") { return "" }
+    text.trim()
+}
+
+test "skill discovery lists only one level and imports readable text on request" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("one/editor")?
+        std.sys.Fs.make_dir_all("one/empty")?
+        std.sys.Fs.make_dir_all("one/.private")?
+        std.sys.Fs.make_dir_all("two/editor")?
+        std.sys.Fs.make_dir_all("two/design")?
+        std.sys.write_text("one/editor/SKILL.md","First")?
+        std.sys.write_text("one/.private/SKILL.md","Hidden")?
+        std.sys.write_text("two/editor/SKILL.md","Second")?
+        std.sys.write_text("two/design/SKILL.md","A\u{0}B")?
+        let found:Vec<SkillSource>=[]
+        scan_skills(mut found,"one","Agents")
+        scan_skills(mut found,"two","Codex")
+        assert found.len()==2
+        assert found[0].name=="editor" && found[0].origin=="Agents"
+        assert read_skill(found[0].path)=="First"
+        assert read_skill(found[1].path).is_empty()
+    }
+}

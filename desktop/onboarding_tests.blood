@@ -1,0 +1,164 @@
+namespace studio
+
+priv fn settle_tour(mut scene:ui.Scene<Msg>,mut s:State) {
+    for _ in 0..2u64 {
+        if !sync_tour(mut s,mut scene) {break}
+        scene.invalidate()
+        frame(mut scene,s)
+    }
+    assert !sync_tour(mut s,mut scene)
+}
+
+priv fn overlaps(a:ui.Rect,b:ui.Rect) -> bool {
+    a.x<b.x+b.w && b.x<a.x+a.w && a.y<b.y+b.h && b.y<a.y+a.h
+}
+
+test "the tour actually points to visible controls without covering them or issuing an action" {
+    for width in [840.0f32,1024.0,1320.0] {
+        let height=if width==840.0 {580.0} else {850.0}
+        let s=initial(agency.agency_store(),"test",1000)
+        s.db.settings.welcome_pending=true
+        let scene=ui.Scene.open<Msg>(2048,width,height)
+        frame(mut scene,s)
+        let first=work_area().child("chat").child("welcome").child("actions").child("tour")
+        assert click_node(mut scene,mut s,first)
+        for i in 0..agency.TOUR_STEPS {
+            let n=i+1
+            assert s.tour.step==n && s.page==tour_page(n)
+            settle_tour(mut scene,mut s)
+            let .Some(card)=scene.rect_of(tour_card()) else {assert false;return}
+            let target=s.tour.target
+            assert target.w>0.0 && target.h>0.0 && !overlaps(target,card)
+            assert target.x>=0.0 && target.x+target.w<=width && target.y>=0.0 && target.y+target.h<=height
+            assert card.x>=0.0 && card.y>=0.0 && card.x+card.w<=width && card.y+card.h<=height
+            if n!=1 && n!=3 {
+                let c=s.tour.control
+                assert c.w>0.0 && c.h>0.0 && !overlaps(c,card)
+                assert c.x>=0.0 && c.y>=0.0 && c.x+c.w<=width && c.y+c.h<=height
+            }
+            let .Some(detail)=scene.rect_of(tour_card().child("detail")) else {assert false;return}
+            let .Some(next)=scene.rect_of(tour_card().child("actions").child("next")) else {assert false;return}
+            assert detail.y+detail.h<=next.y && next.y+next.h<=card.y+card.h
+            click_at(mut scene,mut s,target.x+target.w-14.0,target.y+target.h*0.5)
+            assert s.tour.step==n && s.form.page.is_empty() && s.req.is_empty()
+            assert click_node(mut scene,mut s,tour_card().child("actions").child("next"))
+        }
+        assert s.tour.step==0 && !s.db.settings.welcome_pending && s.page=="providers"
+        assert s.rt.dirty && s.rt.test_provider==0 && !s.rt.local_models.pending
+        assert s.db.missions.is_empty() && s.db.tasks.is_empty() && s.db.posts.is_empty() && s.db.artifacts.is_empty()
+        assert agency.starter_available(s.db)
+        open_form(mut s,"local",0)
+        assert s.form.active
+        change(mut s,"agent-model","local-after-tour")
+        commit_form(mut s)
+        assert s.db.projects.len()==1 && s.project==100 && s.mode=="direct" && s.db.agents[0].provider==3
+    }
+}
+
+test "F1 replay protects a draft, restores the compact workspace and never submits on Enter" {
+    let s=initial(agency.agency_store(),"test",1000)
+    s.draft="Leave this draft unsent"
+    prepare_editor(mut s.entry,s.draft)
+    s.db.settings.sidebar_hidden=true
+    let before=std.json.encode(s.db)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.F {n:1}})
+    settle_tour(mut scene,mut s)
+    assert s.tour.step==1 && s.tour.target.w>0.0
+    input_event(mut scene,mut s,.Key {key:.Right})
+    settle_tour(mut scene,mut s)
+    assert s.page=="team"
+    input_event(mut scene,mut s,.Key {key:.Left})
+    settle_tour(mut scene,mut s)
+    assert s.tour.step==1
+    for _ in 0..3u64 {
+        input_event(mut scene,mut s,.Key {key:.Enter})
+        settle_tour(mut scene,mut s)
+    }
+    assert s.tour.step==4 && s.page=="inbox" && s.db.missions.is_empty()
+    assert click_node(mut scene,mut s,tour_card().child("actions").child("back"))
+    settle_tour(mut scene,mut s)
+    let send=ui.key("root").child("tour-workspace").child("main").child("work").child("chat").child("dock").child("composer").child("toolbar").child("send").child("action")
+    assert click_node(mut scene,mut s,send)
+    assert s.tour.step==3 && s.db.missions.is_empty()
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.tour.step==0 && s.page=="chat" && !s.rt.dirty
+    assert s.draft=="Leave this draft unsent" && before==std.json.encode(s.db) && s.req.is_empty()
+    assert scene.rect_of(chrome().child("rail")).is_none()
+}
+
+test "Skip tour dismisses first launch once and Settings replay returns to Settings" {
+    let s=initial(agency.agency_store(),"test",1000)
+    s.db.settings.welcome_pending=true
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.F {n:1}})
+    settle_tour(mut scene,mut s)
+    assert click_node(mut scene,mut s,tour_card().child("actions").child("exit"))
+    assert s.tour.step==0 && s.page=="chat" && !show_start(s) && s.rt.dirty
+    s.rt.dirty=false
+    s.page="settings"
+    s.focus=""
+    start_tour(mut s,agency.TOUR_STEPS)
+    scene.invalidate()
+    frame(mut scene,s)
+    settle_tour(mut scene,mut s)
+    assert click_node(mut scene,mut s,tour_card().child("actions").child("next"))
+    assert s.page=="settings" && !s.rt.dirty && s.tour.step==0
+}
+
+test "replaying the tour leaves the selected result, search and running jobs alone" {
+    let s=board_fixture()
+    let queued=agency.send_message(mut s.db,101,102,"team","Pending brief",1250)
+    assert queued.error.is_empty() && agency.has_work(s.db)
+    s.page="board"
+    s.board_filter="#132"
+    tap(mut s,"inspect-task",132)
+    assert s.side.task==132
+    let before=std.json.encode(s.db)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.F {n:1}})
+    assert s.tour.step==1
+    for _ in 0..agency.TOUR_STEPS {
+        settle_tour(mut scene,mut s)
+        input_event(mut scene,mut s,.Key {key:.Right})
+    }
+    assert s.tour.step==0 && s.page=="board" && s.side.task==132 && s.board_filter=="#132"
+    assert std.json.encode(s.db)==before && s.rt.test_provider==0
+}
+
+test "quick setup from welcome changes the starter team without a connection attempt" {
+    let s=initial(agency.agency_store(),"test",5000)
+    s.db.settings.welcome_pending=true
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,work_area().child("chat").child("welcome").child("actions").child("local"))
+    assert s.form.page=="local" && s.form.flag
+    change(mut s,"agent-model","example-model")
+    commit_form(mut s)
+    assert s.form.page.is_empty() && s.error.is_empty() && s.mode=="direct"
+    assert s.db.settings.default_provider==3 && !s.db.settings.welcome_pending && s.db.agents[4].provider==3
+    assert s.req=="refresh" && s.rt.test_provider==0 && s.db.missions.is_empty()
+}
+
+test "model discovery requires a click and its results expire on a URL edit" {
+    let s=initial(agency.agency_store(),"test",5000)
+    s.db.settings.welcome_pending=true
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    open_form(mut s,"local",0)
+    frame(mut scene,s)
+    let model=ui.key("root").child("dialog").child("modal-local").child("body").child("model")
+    assert !s.rt.local_models.pending
+    assert click_node(mut scene,mut s,model.child("actions").child("find"))
+    assert s.rt.local_models.pending && s.rt.local_models.endpoint==agency.LOCAL_CHAT
+    s.rt.local_models=agency.LocalModels {names:["sample-a","sample-b"]}
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,model.child("local-1"))
+    assert s.form.model=="sample-b" && s.db.missions.is_empty()
+    tap(mut s,"find-local",0)
+    change(mut s,"endpoint","http://localhost:1234/v1/chat/completions")
+    assert !s.rt.local_models.pending && s.rt.local_models.names.is_empty()
+}

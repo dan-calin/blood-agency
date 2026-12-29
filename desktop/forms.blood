@@ -1,0 +1,370 @@
+namespace studio
+
+priv fn form_title(f: Form) -> str {
+    if f.page=="project" && f.menu=="visual" { return "Allow AI visual review?" }
+    if f.page=="agent" && f.menu=="role-draft" { return "Draft role instructions" }
+    match f.page {
+        "project" => if f.id==0 { "New project" } else { "Edit project" }
+        "repo" => "Git repository"
+        "reader" => "${agency.compact(f.name,38)}  ·  ${f.kind}"
+        "file" => agency.compact(f.name,40)
+        "agent" => if f.id==0 { "Add agent" } else { "Agent profile" }
+        "chat" => "New direct chat"
+        "closed-chats" => "Closed chats"
+        "archive" => "Archived items"
+        "archive-project" => "Archive project?"
+        "archive-channel" => "Archive channel?"
+        "remove-group" => "Delete group?"
+        "move-project" => "Move to group"
+        "rename" => "Rename ${f.summary}"
+        "channel" => "New channel"
+        "group" => "New group"
+        "department" => "New department"
+        "delete-department" => "Delete department?"
+        "probe" => "Test connection?"
+        "local" => "Use a local model"
+        "default-provider" => "Default provider"
+        "team-provider" => "Set team provider"
+        "provider" => if f.id==0 { "Add provider" } else { "Provider settings" }
+        "skill" => if f.id==0 { "Add skill" } else { agency.compact(f.name,38) }
+        "limits" => "Run limits"
+        "note" => "Add observation"
+        "topic" => "New memory topic"
+        "link" => "Link topics"
+        "unlink" => "Remove this link?"
+        "forget" => "Forget this observation?"
+        "recipient" => "Message an agent"
+        "sharing" => "Who can receive this message?"
+        "mode" => "Choose a work mode"
+        "decision" => if f.kind=="limit" { "Continue run #${f.parent}?" } else if f.kind=="loop" { "Change the next step" } else { "Reply to your team" }
+        "stop" => "Stop this run?"
+        "close" => "Work is still running"
+        "draft" => if f.kind=="pick" { agency.compact(f.name,42) } else { "Edit message" }
+        "voice" => if f.kind=="settings" { "Voice dictation" } else { "Set up voice" }
+        "attachments" | "attached" => "Attachments"
+        "picture" => agency.compact(f.name,42)
+        "browse" => if f.kind=="voice" { "Choose audio" } else { "Choose a file" }
+        "queue" => "Message queue"
+        _ => "Blood Agency"
+    }
+}
+
+priv fn form_cta(f: Form) -> str {
+    match f.page {
+        "chat" => "Start chat"
+        "agent" => if f.id>0 { "Save changes" } else { "Add agent" }
+        "project" => if f.id>0 { "Save changes" } else { "Create project" }
+        "channel" => "Create channel"
+        "group" => "Create group"
+        "rename" => "Rename"
+        "archive-project" | "archive-channel" => "Archive"
+        "remove-group" => if f.limit==0 { "Delete group" } else { "Move and delete group" }
+        "move-project" => "Move project"
+        "department" => "Create department"
+        "delete-department" => "Delete department"
+        "probe" => "Send test"
+        "local" => "Use this model"
+        "default-provider" => "Set default"
+        "team-provider" => "Apply to team"
+        "draft" => if f.kind=="pick" { "Save changes" } else { "Use message" }
+        "provider" => "Save provider"
+        "repo" => "Save repository"
+        "skill" => "Save skill"
+        "decision" => "Send reply"
+        "stop" => "Stop run"
+        "note" => "Save observation"
+        "link" => "Save link"
+        "topic" => "Create topic"
+        "forget" => "Forget"
+        "unlink" => "Remove"
+        _ => "Save changes"
+    }
+}
+
+priv fn agent_picker(s: State, mut v: ui.View<Msg>, start_chat: bool) {
+    for a in s.db.agents {
+        if !a.active || a.project!=s.project { continue }
+        let on = s.form.parent==a.id
+        let st = hover(mut v,if on { PINK_BG } else { 0 },9.0)
+        v.row("agent-${a.id}",ui.Box { h: .Fixed(54.0), align: .Center, gap: 11.0, pad: ui.Insets.xy(11.0,0.0), style: st }) { mut v =>
+            avatar(mut v,"face",a.avatar,33.0)
+            v.col("label",ui.Box { gap: 3.0 }) { mut v =>
+                label(mut v,"name",agency.compact(a.name,25),14.0,TEXT,ui.FACE_SEMIBOLD)
+                label(mut v,"role",agency.compact(a.role,30),12.5,MUTE)
+            }
+            badge(mut v,"provider",agency.compact(agency.provider_name(s.db,a.provider),14),SUB)
+            if on { icon(mut v,"tick","check",ROSE) }
+        }
+        v.on_click(act(if start_chat { "parent" } else { "target" },a.id))
+    }
+}
+
+priv fn mode_item(mut v: ui.View<Msg>, key: str, mode: str, symbol: str, title: str, text: str, on: bool) {
+    let st = hover(mut v,if on { PINK_BG } else { 0x1c1c1f },10.0,if on { 0x883548 } else { LINE })
+    v.row(key,ui.Box { pad: ui.Insets.all(15.0), gap: 13.0, align: .Center, style: st }) { mut v =>
+        icon(mut v,"glyph",symbol,if on { ROSE } else { MUTE })
+        v.col("caption",ui.Box { gap: 5.0 }) { mut v =>
+            label(mut v,"title",title,15.0,TEXT,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"body",text,13.5,SUB)
+        }
+        if on { icon(mut v,"check","check",ROSE) }
+    }
+    v.on_click(act(mode))
+    v.describe_radio(on)
+}
+
+priv fn closed_chats(s:State, mut v:ui.View<Msg>) {
+    let levels=activity_by_id(s)
+    let latest:Map<u64,u64>=[]
+    for post in s.db.posts { latest.insert(post.room,post.at) }
+    paragraph(mut v,"detail","Reopen a conversation to bring it back to the sidebar with its original history.",13.5,MUTE)
+    let n:u64=0
+    for j in 0..s.db.rooms.len() {
+        let room=s.db.rooms[s.db.rooms.len()-1-j]
+        if !room.archived || room.direct==0 || room.project!=s.project { continue }
+        n+=1
+        if n>s.form.limit { button(mut v,"more","Show more chats",act("more-chats")); break }
+        let name=agency.compact(agency.name_of(s.db,room.direct),16)
+        let time=if latest.lookup(room.id) is .Some(at) { relative_time(s.now,at) } else { "No messages" }
+        v.row("closed-${room.id}",ui.Box { align:.Center, gap:12.0 }) { mut v =>
+            avatar(mut v,"portrait",avatar_for(s.db,room.direct),34.0)
+            v.col("detail",ui.Box { gap:4.0 }) { mut v =>
+                label(mut v,"title",agency.compact(room.name,27),14.5,TEXT,ui.FACE_SEMIBOLD)
+                label(mut v,"meta","$name  ·  #${room.id}  ·  $time",12.0,MUTE)
+            }
+            let level=levels.lookup(room.id) ?? 0
+            if level!=0 { status_mark(mut v,level) }
+            button(mut v,"reopen","Reopen",act("open",room.id))
+        }
+        rule(mut v,"line-${room.id}")
+    }
+}
+
+priv fn delete_department_fields(s:State, mut v:ui.View<Msg>) {
+    let f=s.form
+    if f.summary.is_empty() {
+        paragraph(mut v,"detail","Delete “${f.name}” from this project? The department is empty.",15.0,TEXT)
+        return
+    }
+    paragraph(mut v,"detail","Where should ${f.summary} move when you delete “${f.name}”?",15.0,TEXT)
+    v.col("destination",ui.Box { gap:7.0 }) { mut v =>
+        label(mut v,"label","Move members to",13.0,SUB,ui.FACE_MEDIUM)
+        subgroup(mut v,"current",dept_name(s.db,f.parent),f.menu=="move",act("menu-move"))
+        if f.menu=="move" {
+            choice(mut v,"office","Project office",f.parent==0,act("parent"))
+            for d in s.db.departments {
+                if d.project==s.project && d.id!=f.id {
+                    choice(mut v,"dest-${d.id}",d.name,d.id==f.parent,act("parent",d.id))
+                }
+            }
+        }
+    }
+    paragraph(mut v,"keep","Everyone keeps their role, provider, skills, chats and ongoing work.",13.0,MUTE)
+}
+
+priv fn form_fields(s: State, mut v: ui.View<Msg>) {
+    let f = s.form
+    match f.page {
+        "project" => project_fields(s,mut v)
+        "agent" => agent_fields(s,mut v)
+        "repo" => repo_fields(s,mut v)
+        "reader" => reading_body(f,mut v)
+        "voice" => voice_fields(s,mut v)
+        "attachments" => attachment_fields(s,mut v)
+        "attached" => attached_fields(s,mut v)
+        "picture" => picture_fields(s,mut v)
+        "browse" => browse_fields(s,mut v)
+        "queue" => queued_fields(s,mut v)
+        "file" => file_fields(f,mut v)
+        "team-provider" | "default-provider" => {
+            let project=s.db.projects[current_project(s)].name
+            let text=if f.page=="default-provider" {
+                "This connection will be assigned to everyone on new projects and new hires. You can change each agent's provider in Team."
+            } else {
+                "Choose one connection for all current agents in $project. New agents use the global default. You can still change individual profiles in Team."
+            }
+            paragraph(mut v,"impact",text,14.0,SUB)
+            for p in s.db.providers {
+                if p.enabled { choice(mut v,"source-${p.id}",p.name,f.provider==p.id,act("provider",p.id)) }
+            }
+            paragraph(mut v,"context","Future requests can include prior messages, project memory and approved repository excerpts. Switching does not send a message.",13.0,AMBER)
+        }
+        "probe" => {
+            let name=agency.provider_name(s.db,f.id)
+            paragraph(mut v,"details","Send one short request to $name using the saved configuration. This may use provider quota. No messages, skills, memory or project files are included.",14.0,SUB)
+        }
+        "provider" => provider_fields(f,mut v)
+        "local" => local_fields(s,mut v)
+        "sharing" => sharing_fields(s,mut v)
+        "skill" => skill_fields(s,mut v)
+        "limits" => limits_fields(f,mut v)
+        "group" => field(mut v,"name","Group name","e.g. Clients",f.name)
+        "department" => field(mut v,"name","Department name","e.g. Customer success",f.name)
+        "delete-department" => delete_department_fields(s,mut v)
+        "closed-chats" => closed_chats(s,mut v)
+        "archive" => archive_fields(s,mut v)
+        "rename" => field(mut v,"name","Name","Enter a new name",f.name)
+        "move-project" => move_fields(s,mut v)
+        "remove-group" => remove_group_fields(s,mut v)
+        "archive-project" | "archive-channel" => {
+            paragraph(mut v,"detail","Hide “${f.name}” from the sidebar? You can restore it from Archived items. Your history, tasks and files will stay available.",14.5,SUB)
+        }
+        "channel" => {
+            field(mut v,"name","Channel name","e.g. Product updates",f.name)
+            paragraph(mut v,"detail",if f.summary.is_empty() { "Start a fresh conversation with the same project team and shared notes." } else { "Start a conversation in ${f.summary}." },13.0,MUTE)
+        }
+        "note" | "topic" | "link" | "forget" | "unlink" => memory_fields(s,mut v)
+        "draft" => {
+            v.row("paste",ui.Box.row(10.0)) { mut v =>
+                button(mut v,"clipboard","Paste from clipboard",act("writing-paste"))
+                label(mut v,"bytes","${agency.file_size(f.body.len())} / 20 MB",12.5,MUTE)
+            }
+            let space=std.num.min<f32>(720.0,v.height()-46.0)-281.0
+            let rows=(std.num.max<f32>(110.0,space)/WRITE_H).to_u64()
+            writing_field(s,mut v,"Message","Write your brief",rows)
+        }
+        "decision" => {
+            paragraph(mut v,"question",f.summary,15.0,TEXT)
+            if f.kind=="limit" {
+                let .Some(m)=agency.find_mission(s.db,f.parent) else { return }
+                let run=s.db.missions[m]
+                let limits=agency.mode_limits(s.db.settings,run.mode)
+                paragraph(mut v,"usage","${agency.count_label(run.used,"model call")} used. Continuing may use more provider quota. Your settings for other runs stay the same.",13.5,SUB)
+                if run.mode=="persistent" && s.db.settings.calls==0 && s.db.settings.minutes==0 {
+                    paragraph(mut v,"risk","No call or time limit. Loop protection stays on.",13.5,AMBER)
+                    button(mut v,"unlimited","Continue without limits",act("remove-run-limits"),true,true)
+                } else {
+                    paragraph(mut v,"limit","Additional allowance from now · $limits",14.0,TEXT)
+                    button(mut v,"extend","Extend run",act("extend-run"),true,true)
+                    if run.mode=="persistent" {
+                        button(mut v,"unlimited","Continue without limits for this run only",act("remove-run-limits"),false,true)
+                    }
+                }
+                return
+            }
+            writing_field(s,mut v,"Your reply","Give the team a decision or direction",4)
+        }
+        "chat" | "recipient" => {
+            if f.page=="chat" {
+                field(mut v,"name","Chat title  ·  optional","Use the agent’s name",f.name)
+                paragraph(mut v,"hint","One agent, with its own conversation history and no shared project notes.",13.5,MUTE)
+            }
+            v.col("members",ui.Box { gap: 4.0 }) { mut v => agent_picker(s,mut v,f.page=="chat") }
+        }
+        "mode" => {
+            let name = agency.compact(agency.name_of(s.db,lead(s)),16)
+            let c = s.db.settings
+            mode_item(mut v,"direct","direct","chat","Direct","One agent without delegation. ${agency.mode_limits(c,"direct")}.",s.mode=="direct")
+            mode_item(mut v,"team","team-mode","team","Team","$name coordinates your team. ${agency.mode_limits(c,"team")}.",s.mode=="team")
+            mode_item(mut v,"persistent","persistent","clock","Persistent","${agency.mode_limits(c,"persistent")}. Keep the app open. Repeated work pauses in Inbox.",s.mode=="persistent")
+        }
+        "close" => paragraph(mut v,"detail","Closing the app stops running processes. Persistent work can resume on reopening if enabled. Other runs will be paused. Interrupted calls may count toward your provider quota.",14.0,SUB)
+        "stop" => paragraph(mut v,"detail","Outstanding calls will stop. The conversation and completed files stay available. Stopped runs cannot be resumed.",14.0,SUB)
+        _ => ()
+    }
+}
+
+priv fn modal_height(f: Form) -> f32 {
+    match f.page {
+        "project" => if f.id==0 { 744.0 } else if f.menu=="visual" || f.body.len()>62 || f.body.contains("\n") { 710.0 } else { 635.0 }
+        "delete-department" => if f.summary.is_empty() { 262.0 } else if f.menu=="move" { 532.0 } else { 380.0 }
+        "closed-chats" | "archive" | "move-project" => 436.0
+        "archive-channel" | "archive-project" => 290.0
+        "remove-group" => if f.limit>0 { 465.0 } else { 260.0 }
+        "rename" => 260.0
+        "voice" => 408.0
+        "attachments" | "queue" => 502.0
+        "attached" => 610.0
+        "picture" | "browse" => 650.0
+        "group" | "department" => 252.0
+        "probe" | "channel" | "close" | "stop" | "forget" | "unlink" => 300.0
+        "topic" => 336.0
+        "chat" | "skill" => 632.0
+        "recipient" | "mode" => 475.0
+        "agent" => 741.0
+        "repo" => 767.0
+        "file" | "reader" | "draft" | "sharing" => 720.0
+        "limits" => 675.0 + (if f.limit_calls { 70.0 } else { 0.0 }) + (if f.limit_time { 70.0 } else { 0.0 })
+        "local" | "provider" | "team-provider" | "default-provider" => 558.0
+        _ => 438.0
+    }
+}
+
+priv fn modal(s: State, mut v: ui.View<Msg>, height: f32) {
+    let f = s.form
+    let drafting=f.page=="agent" && f.menu=="role-draft"
+    let reviewing=f.page=="project" && f.menu=="visual"
+    let limited=f.page=="decision" && f.kind=="limit"
+    let select = f.page=="archive" || f.page=="recipient" || f.page=="mode" || f.page=="closed-chats" || f.page=="attachments" || f.page=="attached" || f.page=="queue" || f.page=="browse" || f.page=="picture"
+    let view = f.page=="skill" && f.id!=0 || f.page=="reader" || f.page=="sharing"
+    let short = f.page=="rename" || f.page=="remove-group" || f.page.starts_with("archive-") || f.page=="stop" || f.page=="close" || f.page=="group" || f.page=="department" || f.page=="mode"
+    let width: f32 = if short { 480.0 } else if f.page=="file" || f.page=="draft" || f.page=="reader" || f.page=="picture" { 765.0 } else if f.page=="agent" || f.page=="repo" || (f.page=="project" && f.id==0) { 610.0 } else { 548.0 }
+    let h = std.num.min<f32>(height-46.0,modal_height(f))
+    let scrim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0,0.67)), overlay: true, blocks_input: true })
+    v.col("dialog",ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+        let panel_st = v.style(ui.Style { bg: .Some(col(RAIL)), border: .Some(col(0x3b3b41)), border_w: 1.0, radius: 16.0, overlay: true, blocks_input: true })
+        v.col("modal-${f.page}",ui.Box { w: .Fixed(width), h: .Fixed(h), style: panel_st }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape,ui.Mods {},act("cancel"))
+            if f.page=="rename" { v.key(.Enter,ui.Mods {},act("save")) }
+            if !drafting && !limited && !select && !view && f.page!="voice" && f.page!="file" && f.page!="close" && f.page!="stop" && f.page!="probe" && f.page!="delete-department" && f.page!="remove-group" && !f.page.starts_with("archive-") {
+                v.key(.Enter,ui.Mods { cmd: true, ctrl: true },act("save"))
+                v.key(.Enter,ui.Mods { cmd: true },act("save"))
+            }
+            v.row("title",ui.Box { h: .Fixed(65.0), align: .Center, gap: 11.0, pad: ui.Insets.xy(23.0,0.0) }) { mut v =>
+                if f.page=="agent" { avatar(mut v,"face",if f.id==0 { 1+(s.db.agents.len()%7) } else { avatar_for(s.db,f.id) },33.0) }
+                label(mut v,"heading",form_title(f),18.5,TEXT,ui.FACE_SEMIBOLD)
+                v.space()
+                icon_btn(mut v,"close","close",act("cancel"))
+            }
+            rule(mut v,"line")
+            if f.page=="reader" { reading_nav(f,mut v) }
+            let body_id=if f.page=="reader" { "page-${f.id}-${f.section}-${f.contents}-${f.original}" }
+                else if drafting { if s.rt.role.text.is_empty() { "role-confirm" } else { "role-preview" } } else if reviewing { "review-consent" } else { "body" }
+            v.scroll(body_id,ui.Box { h: .Fill, pad: ui.Insets.xy(24.0,20.0), gap: 16.0 }) { mut v =>
+                form_fields(s,mut v)
+                gap(mut v,"bottom",5.0)
+            }
+            if !s.error.is_empty() {
+                v.row("problem",ui.Box { pad: ui.Insets.xy(24.0,8.0) }) { mut v =>
+                    paragraph(mut v,"error",s.error,13.0,ROSE)
+                }
+            }
+            if !select {
+                rule(mut v,"actions")
+                if reviewing {visual_footer(s,mut v)}
+                v.row("actions",ui.Box { h: .Fixed(68.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(24.0,0.0) }) { mut v =>
+                    if f.page=="repo" && !s.db.projects[current_project(s)].repository.is_empty() { button(mut v,"detach","Disconnect",act("detach")) }
+                    if f.page=="decision" { button(mut v,"stop","Stop run",act("form-stop",f.parent)) }
+                    v.space()
+                    if limited { button(mut v,"later","Decide later",act("cancel")) }
+                    else if f.page=="voice" { voice_actions(s,mut v) }
+                    else if reviewing {
+                        button(mut v,"back","Back",act("cancel"))
+                        if f.candidate!=0 { button(mut v,"allow","Save and enable",act("review-allow"),true) }
+                    }
+                    else if drafting {
+                        button(mut v,"back","Back to profile",act("cancel"))
+                        if !s.rt.role.text.is_empty() { button(mut v,"apply","Use instructions",act("apply-ai"),true) }
+                        else if !s.rt.role.active && !agency.role_pending(s.rt.role) { button(mut v,"generate","Send request",act("send-ai"),true) }
+                    } else if f.page=="close" {
+                        button(mut v,"exit","Save and exit",.Exit)
+                        button(mut v,"stay","Keep running",act("cancel"),true)
+                    } else if f.page=="file" || f.page=="reader" {
+                        if f.page=="file" { button(mut v,"folder","Show file",act("reveal",f.id)) }
+                        if f.page=="reader" && f.flag { button(mut v,"folder","Show in folder",act("show-attachment")) }
+                        button(mut v,"copy","Copy contents",act("copy-file"))
+                        button(mut v,"done","Close",act("cancel"),true)
+                    } else if f.page=="sharing" {
+                        button(mut v,"team","Manage team",act("team"))
+                        button(mut v,"done","Back to draft",act("cancel"),true)
+                    } else if view { button(mut v,"done","Close",act("cancel")) }
+                    else {
+                        button(mut v,"cancel","Cancel",act("cancel"))
+                        button(mut v,"save",form_cta(f),act("save"),true)
+                    }
+                }
+            }
+        }
+    }
+}

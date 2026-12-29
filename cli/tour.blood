@@ -1,0 +1,33 @@
+namespace agencyctl
+
+priv fn run_tour(args:Vec<str>) -> u8 needs {std.sys.Stdio} {
+    let total=agency.TOUR_STEPS
+    if args.contains("--json") {
+        let steps:Vec<agency.TourStep>=[]
+        for i in 0..total { steps.push(agency.tour_step(i+1)) }
+        emit(std.json.encode(steps))
+        return 0
+    }
+    let interactive=std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    emit("Blood Agency · Quick tour\nExamples only. No commands run or messages sent.")
+    let step=1u64
+    while step<=total {
+        let t=agency.tour_step(step)
+        emit("\n$step/$total  ${t.area} · ${t.title}\n${t.body}\n  ${t.command}")
+        if !interactive {step+=1;continue}
+        loop {
+            let action=if step==total {"finish"} else {"next"}
+            let back=if step>1 {"   b back"} else {""}
+            std.sys.Stdio.write_out("\nEnter $action$back   q quit > ") ?? ()
+            let data=std.bytes.Bytes.new()
+            let .Ok(n)=try std.sys.Stdio.read_in(mut data) else {return 0}
+            if n==0 {return 0}
+            let line=(data.to_str() ?? "").trim()
+            if line=="q" {return 0}
+            if line=="b" && step>1 {step-=1;break}
+            if line.is_empty() || line=="n" {step+=1;break}
+        }
+    }
+    emit("\nRun agency help to see commands and setup options.")
+    0
+}

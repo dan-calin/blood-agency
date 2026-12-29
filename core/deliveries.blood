@@ -1,0 +1,134 @@
+namespace agency
+
+// Agents can name a saved file or a task. The only link targets are local
+// artifact IDs in this conversation, never a path supplied in a message.
+pub fn find_artifact(db:Store,id:u64) -> Option<u64> {
+    for i in 0..db.artifacts.len() { if db.artifacts[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn digit_char(b:u8) -> bool { b>='0' && b<='9' }
+
+pub fn mentions_task(text:str,id:u64) -> bool {
+    if id==0 { return false }
+    let token="#$id"
+    if !text.contains(token) { return false }
+    let parts=text.split(token)
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || !digit_char(parts[i].byte(0)) { return true }
+    }
+    false
+}
+
+priv fn filename_char(b:u8) -> bool {
+    digit_char(b) || (b>='a' && b<='z') || b=='_' || b=='-'
+}
+
+priv fn mentions_filename(body:str,item:Artifact) -> bool {
+    let name=lower(item.name)
+    if name.is_empty() || !body.contains(name) { return false }
+    let parts=body.split(name)
+    for i in 1..parts.len() {
+        let left=parts[i-1]
+        let right=parts[i]
+        if !left.is_empty() && filename_char(left.byte(left.len()-1)) && !left.ends_with("${item.id}-") { continue }
+        if !right.is_empty() && filename_char(right.byte(0)) { continue }
+        if right.len()>1 && right.starts_with(".") && filename_char(right.byte(1)) { continue }
+        return true
+    }
+    false
+}
+
+pub fn delivery_ids(db:Store,p:Post) -> Vec<u64> {
+    if p.agent==0 || p.mission==0 || (p.kind!="result" && p.kind!="handoff" && p.kind!="reply") { return [] }
+    let ids:Vec<u64>=[]
+    if !p.deliveries.is_empty() {
+        for id in p.deliveries {
+            if id>=p.id || ids.contains(id) { continue }
+            let .Some(a)=find_artifact(db,id) else { continue }
+            if task_room(db,db.artifacts[a].task)==p.room { ids.push(id) }
+        }
+        return move ids
+    }
+    let body=lower(p.body)
+    let preferred:Set<str>=[]
+    if body.contains("#") {
+        for item in db.artifacts {
+            if item.id<p.id && mentions_task(body,item.task) && task_room(db,item.task)==p.room {
+                let _=preferred.insert(lower(item.name))
+            }
+        }
+    }
+    let origin=task_for_post(db,p)
+    let named:Vec<u64>=[]
+    let referenced:Set<str>=[]
+    for f in db.artifacts {
+        if f.id>=p.id { continue }
+        let .Some(i)=find_task(db,f.task) else { continue }
+        let t=db.tasks[i]
+        if task_room(db,t.id)!=p.room { continue }
+        let same=t.mission==p.mission
+        let cited=mentions_task(body,t.id)
+        if !cited && preferred.contains(lower(f.name)) { continue }
+        if (same && (p.kind=="result" || t.id==origin)) || cited {
+            ids.push(f.id)
+            let _=referenced.insert(lower(f.name))
+        } else if mentions_filename(body,f) { named.push(f.id) }
+    }
+    // An explicit task or a new delivery takes precedence over older copies.
+    // Otherwise retain all matches, each identified by task and run in the UI.
+    for id in named {
+        if find_artifact(db,id) is .Some(i) && !referenced.contains(lower(db.artifacts[i].name)) { ids.push(id) }
+    }
+    move ids
+}
+
+pub fn task_for_post(db:Store,p:Post) -> u64 {
+    if p.task!=0 && task_room(db,p.task)==p.room { return p.task }
+    if p.mission==0 || p.agent==0 { return 0 }
+    let found:u64=0
+    for t in db.tasks {
+        if t.mission!=p.mission || t.id>=p.id { continue }
+        let assignment=(p.kind=="assignment" || p.kind=="question") && t.agent==p.target && t.prompt==p.body
+        let outcome=(p.kind=="handoff" || p.kind=="reply" || p.kind=="result") && t.agent==p.agent && t.result==p.body
+        if assignment || outcome {
+            if found!=0 { return 0 }
+            found=t.id
+        }
+    }
+    found
+}
+
+pub fn available_artifact(home:str,db:Store,file:Artifact) -> str needs {std.sys.Fs} {
+    let .Some(t)=find_task(db,file.task) else { return "" }
+    let mission=db.tasks[t].mission
+    let runs=std.path.join(home,"runs")
+    let dirs=[runs.clone(),std.path.join(runs,"$mission"),workdir(home,mission,file.task)]
+    for dir in dirs {
+        let .Ok(info)=try std.sys.Fs.lstat(dir) else { return "" }
+        if !(info.kind is .Dir) { return "" }
+    }
+    let path=artifact_path(home,db,file)
+    if path.is_empty() { return "" }
+    let .Ok(info)=try std.sys.Fs.lstat(path) else { return "" }
+    if !(info.kind is .File) { return "" }
+    std.path.resolve(path) ?? ""
+}
+
+priv fn recent_deliveries(db:Store,room:u64) -> str {
+    let files=""
+    let seen:u64=0
+    for j in 0..db.artifacts.len() {
+        let a=db.artifacts[db.artifacts.len()-j-1]
+        if task_room(db,a.task)!=room { continue }
+        let .Some(i)=find_task(db,a.task) else { continue }
+        let t=db.tasks[i]
+        if seen==0 {
+            files.push("\nRecorded deliveries in this chat. To link a file, cite its exact filename and task number. The app creates the link. Do not invent filesystem paths or UI directions.")
+        }
+        files.push("\n${a.name} · task #${t.id} · run #${t.mission}")
+        seen+=1
+        if seen>=12 { break }
+    }
+    move files
+}

@@ -1,0 +1,507 @@
+namespace agency
+
+// The scheduler is pure. A desktop frame and a CLI invocation use the same transitions.
+pub fn post(mut db: Store, room: u64, mission: u64, agent: u64, target: u64, kind: str, body: str, at: u64, task:u64=0) {
+    let id = take_id(mut db)
+    let p=Post { id,room,mission,task,agent,target,kind:kind.clone(),body:cut(body,48000),at }
+    let files=delivery_ids(db,p)
+    p.deliveries=move files
+    db.posts.push(move p)
+}
+
+priv fn destination(db: Store, room: u64, requested: u64, mode: str, goal: str, accepted: bool) -> Outcome {
+    let .Some(r) = find_room(db, room) else { return problem("Choose a conversation.") }
+    let project = db.rooms[r].project
+    let .Some(p) = find_project(db, project) else { return problem("Project not found.") }
+    if db.rooms[r].archived && !accepted && db.rooms[r].direct != 0 { return problem("This direct chat is closed. Reopen it before sending a message.") }
+    if (db.rooms[r].archived && (!accepted || db.rooms[r].direct==0)) || db.projects[p].archived { return problem("Open a current project first.") }
+    let direct = db.rooms[r].direct
+    let lead = db.projects[p].lead
+    let agent = if direct != 0 { direct } else if requested == 0 { lead } else { requested }
+    if !belongs(db, agent, project) { return problem("This person belongs to a different project.") }
+    let .Some(a) = find_agent(db, agent) else { return problem("Agent not found.") }
+    if !db.agents[a].active { return problem("This agent is paused.") }
+    let .Some(c) = find_provider(db, db.agents[a].provider) else { return problem("Choose a provider.") }
+    if !db.providers[c].enabled { return problem("Enable the agent's connection in Providers.") }
+    let text = goal.trim()
+    if text.is_empty() { return problem("Write a message first.") }
+    if text.len() > 24000 { return problem("Please shorten this message to 24 KiB.") }
+    if mode != "direct" && mode != "team" && mode != "persistent" { return problem("Choose direct, team or persistent mode.") }
+    if accepted && direct==0 && mode!="direct" && agent!=lead { return problem("The team lead changed. Remove this message and send it to the new lead.") }
+    ok(agent)
+}
+
+pub fn start(mut db: Store, room: u64, requested: u64, mode: str, goal: str, at: u64, accepted: bool = false) -> Outcome {
+    let target=destination(db,room,requested,mode,goal,accepted)
+    if !target.error.is_empty() { return target }
+    let agent=target.id
+    let r=find_room(db,room) ?? 0
+    let p=find_project(db,db.rooms[r].project) ?? 0
+    let direct=db.rooms[r].direct
+    let lead=db.projects[p].lead
+    let text=goal.trim()
+    let solo = direct > 0 || mode == "direct" || agent != lead
+    let policy = if solo { "direct" } else { mode.clone() }
+    let id = take_id(mut db)
+    let source = if solo { "" } else { db.projects[p].repository.clone() }
+    let developer = if solo { 0 } else { db.projects[p].developer }
+    let checks = db.projects[p].checks.clone()
+    let reviewer=if solo { 0u64 } else { visual_reviewer(db,db.projects[p].id) }
+    let run=Mission { id, room, agent, mode: move policy, goal: text.clone(), started: at,
+        repository: move source, developer, checks: move checks,web_checks:db.projects[p].web_checks,
+        visual_reviewer:reviewer,visual_consent:if reviewer==0 { 0 } else { db.projects[p].visual_consent },deadline:0,budget:0 }
+    apply_limits(mut run,db.settings,at)
+    db.missions.push(move run)
+    post(mut db, room, id, 0, agent, "message", text, at)
+    let task_id = take_id(mut db)
+    db.tasks.push(Task { id: task_id, mission: id, agent, kind: if solo { "direct" } else { "lead" }, prompt: move text, at })
+    ok(id)
+}
+
+pub fn terminal(status: str) -> bool {
+    status == "done" || status == "cancelled" || status == "failed"
+}
+
+pub fn busy(db: Store, agent: u64) -> bool {
+    for t in db.tasks { if t.agent == agent && t.status == "running" { return true } }
+    false
+}
+
+pub fn task_room(db: Store, task: u64) -> u64 {
+    let .Some(t) = find_task(db, task) else { return 0 }
+    let .Some(m) = find_mission(db, db.tasks[t].mission) else { return 0 }
+    db.missions[m].room
+}
+
+pub fn running(db: Store) -> u64 {
+    let n: u64 = 0
+    for t in db.tasks { if t.status == "running" { n += 1 } }
+    n
+}
+
+pub fn has_work(db: Store) -> bool {
+    for m in db.missions { if m.status == "active" { return true } }
+    ready_message(db).is_some()
+}
+
+priv fn refresh(mut db: Store, m: u64) {
+    if terminal(db.missions[m].status) || db.missions[m].status == "paused" { return }
+    let id = db.missions[m].id
+    let waiting = false
+    for t in db.tasks {
+        if t.mission != id { continue }
+        if t.status == "queued" || t.status == "running" { db.missions[m].status = "active"; return }
+        if t.status == "waiting" { waiting = true }
+    }
+    if waiting { db.missions[m].status = "waiting" }
+}
+
+priv fn escalate(mut db: Store, t: u64, kind: str, question: str, at: u64) {
+    let task = db.tasks[t].id
+    for q in db.inbox { if q.task == task && !q.resolved { return } }
+    let mission = db.tasks[t].mission
+    let .Some(m) = find_mission(db, mission) else { return }
+    let room = db.missions[m].room
+    let who = db.tasks[t].agent
+    let id = take_id(mut db)
+    db.tasks[t].status = "waiting"
+    db.inbox.push(Decision { id, task, question: cut(question, 3500), kind: kind.clone(), at })
+    post(mut db, room, mission, who, 0, "decision", question, at,task)
+    refresh(mut db, m)
+}
+
+pub fn cancel_run(mut db: Store, id: u64, at: u64) -> Outcome {
+    let .Some(m) = find_mission(db, id) else { return problem("Run not found.") }
+    if terminal(db.missions[m].status) { return problem("This run has already ended.") }
+    db.missions[m].status = "cancelled"
+    for t in mut db.tasks {
+        if t.mission == id && !terminal(t.status) { t.status = "cancelled";t.review_resume="" }
+    }
+    for j in 0..db.inbox.len() {
+        if find_task(db, db.inbox[j].task) is .Some(t) && db.tasks[t].mission == id && !db.inbox[j].resolved {
+            db.inbox[j].resolved = true
+            db.inbox[j].answer = "Run cancelled"
+        }
+    }
+    let room = db.missions[m].room
+    post(mut db, room, id, 0, 0, "system", "Run stopped by owner.", at)
+    ok(id)
+}
+
+pub fn pause_run(mut db: Store, id: u64, pause: bool, at: u64) -> Outcome {
+    let .Some(m) = find_mission(db, id) else { return problem("Run not found.") }
+    if terminal(db.missions[m].status) { return problem("This run has already ended.") }
+    if pause {
+        db.missions[m].status = "paused"
+        for t in mut db.tasks {
+            if t.mission == id && t.status == "running" { t.status = "queued"; t.due = at }
+        }
+    } else {
+        db.missions[m].status = "active"
+        refresh(mut db, m)
+    }
+    let room = db.missions[m].room
+    post(mut db, room, id, 0, 0, "system", if pause { "Run paused. In-flight work will restart on resume." } else { "Run resumed." }, at)
+    ok(id)
+}
+
+pub fn recover(mut db: Store, at: u64) -> bool {
+    let changed = false
+    for t in mut db.tasks {
+        if t.status == "running" {
+            t.status = "queued"
+            t.due = at
+            changed = true
+        }
+    }
+    for i in 0..db.missions.len() {
+        if db.missions[i].status != "active" { continue }
+        let id = db.missions[i].id
+        if db.missions[i].mode != "persistent" || !db.settings.auto_resume {
+            let _ = pause_run(mut db, id, true, at)
+            changed = true
+        } else {
+            let room = db.missions[i].room
+            post(mut db, room, id, 0, 0, "system", "Persistent run recovered from the last checkpoint.", at)
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn answer(mut db: Store, question: u64, text: str, at: u64) -> Outcome {
+    if text.trim().is_empty() { return problem("Enter an answer or stop the run.") }
+    for i in 0..db.inbox.len() {
+        if db.inbox[i].id != question || db.inbox[i].resolved { continue }
+        let .Some(t) = find_task(db, db.inbox[i].task) else { return problem("The task is missing.") }
+        let id = db.tasks[t].mission
+        let .Some(m) = find_mission(db, id) else { return problem("Run not found.") }
+        if terminal(db.missions[m].status) { return problem("This run has ended.") }
+        let kind = db.inbox[i].kind.clone()
+        if kind == "limit" {
+            let decision=lower(text.trim())
+            if decision=="unlimited" && db.missions[m].mode=="persistent" {
+                db.missions[m].budget=0
+                db.missions[m].deadline=0
+            } else if decision=="extend" {
+                apply_limits(mut db.missions[m],db.settings,at)
+            } else { return problem("Type extend to apply your current limits, or stop the run.") }
+        }
+        let body = cut(text.trim(), 6000)
+        db.inbox[i].resolved = true
+        db.inbox[i].answer = body.clone()
+        let prompt = db.inbox[i].question.clone()
+        db.tasks[t].context.push("\nOwner answered [$prompt]: $body")
+        db.tasks[t].status = "queued"
+        db.tasks[t].due = at
+        db.tasks[t].failures = 0
+        if kind=="loop" { reset_progress(mut db.tasks[t]) }
+        let room = db.missions[m].room
+        let who = db.tasks[t].agent
+        post(mut db, room, id, 0, who, "answer", body, at)
+        refresh(mut db, m)
+        return ok(id)
+    }
+    problem("This decision is already resolved or does not exist.")
+}
+
+// Expiry must also stop a process that was already running at the time limit.
+// Interrupted tasks keep their original budget reservations. Only an explicit
+// owner extension releases the checkpoint, even with several concurrent tasks.
+pub fn expire_runs(mut db: Store, at: u64) -> bool {
+    let changed = false
+    for m in 0..db.missions.len() {
+        if terminal(db.missions[m].status) || db.missions[m].status=="paused" || !expired(db.missions[m],at) { continue }
+        let id = db.missions[m].id
+        let needs_decision = true
+        for q in db.inbox {
+            if !q.resolved && q.kind=="limit" && find_task(db,q.task) is .Some(t) && db.tasks[t].mission==id {
+                needs_decision = false
+            }
+        }
+        for i in 0..db.tasks.len() {
+            if db.tasks[i].mission!=id { continue }
+            if db.tasks[i].status=="running" {
+                db.tasks[i].status="queued"
+                db.tasks[i].due=at
+                changed=true
+            }
+            if db.tasks[i].status=="queued" && needs_decision {
+                escalate(mut db,i,"limit","This run reached its time limit. Extend the budget or stop here?",at)
+                needs_decision=false
+                changed=true
+            }
+        }
+        if !needs_decision && db.missions[m].status!="waiting" { db.missions[m].status="waiting"; changed=true }
+    }
+    changed
+}
+
+// Reserve only model attempts. All tasks still need a durable attempt ID.
+pub fn claim(mut db: Store, at: u64) -> u64 {
+    if running(db) >= db.settings.parallel { return 0 }
+    for i in 0..db.tasks.len() {
+        if db.tasks[i].status != "queued" || db.tasks[i].due > at { continue }
+        let id = db.tasks[i].mission
+        let .Some(m) = find_mission(db, id) else { continue }
+        if db.missions[m].status != "active" { continue }
+        let agent = db.tasks[i].agent
+        if busy(db, agent) { continue }
+        let model=model_task(db.tasks[i].kind)
+        if expired(db.missions[m],at) { let _=expire_runs(mut db,at);continue }
+        if db.tasks[i].kind=="visual" && (db.tasks[i].attempts!=0 || !visual_allowed(db,db.missions[m])) {
+            end_visual(mut db,i,"missing","Review interrupted or permission changed. No new request sent.",at)
+            continue
+        }
+        if model && call_limit_reached(db,m) {
+            if draining(db,id) { continue }
+            let exhausted = false
+            for q in db.inbox {
+                if !q.resolved && q.kind == "limit" && find_task(db, q.task) is .Some(t) && db.tasks[t].mission == id {
+                    exhausted = true
+                }
+            }
+            if !exhausted {
+                let calls=db.missions[m].used
+                escalate(mut db, i, "limit", "The run reached its limit of ${count_label(calls,"model call")}. Your work is saved. Continue or stop here?", at)
+            }
+            db.missions[m].status = "waiting"
+            continue
+        }
+        let .Some(a) = find_agent(db, agent) else { continue }
+        let provider = db.agents[a].provider
+        let .Some(c) = find_provider(db, provider) else { continue }
+        if !db.agents[a].active || (model && !db.providers[c].enabled) {
+            escalate(mut db, i, "provider", "This agent or its provider is paused. Enable it or change the provider, then retry.", at)
+            continue
+        }
+        db.tasks[i].status = "running"
+        db.tasks[i].attempts += 1
+        if model {
+            db.tasks[i].provider = provider
+            let choice=inference(db.settings,db.providers[c],db.agents[a],db.missions[m].developer)
+            db.tasks[i].model=choice.model.clone()
+            db.tasks[i].effort=choice.effort.clone()
+            db.missions[m].used += 1
+        }
+        db.tasks[i].at = at
+        return db.tasks[i].id
+    }
+    0
+}
+
+pub fn fail_task(mut db: Store, id: u64, reason: str, retryable: bool, at: u64) {
+    let .Some(t) = find_task(db, id) else { return }
+    if db.tasks[t].status != "running" { return }
+    if db.tasks[t].kind=="visual" { end_visual(mut db,t,"missing",reason,at);return }
+    let mission = db.tasks[t].mission
+    let .Some(m) = find_mission(db, mission) else { return }
+    let room = db.missions[m].room
+    let who = db.tasks[t].agent
+    db.tasks[t].failures += 1
+    if retryable && db.missions[m].mode == "persistent" && db.tasks[t].failures <= db.settings.retries {
+        db.tasks[t].status = "queued"
+        db.tasks[t].due = at + 10000 * db.tasks[t].failures
+        post(mut db, room, mission, who, 0, "system", "$reason Retrying after a short delay.", at)
+    } else {
+        escalate(mut db, t, "provider", reason, at)
+    }
+}
+
+priv fn finish(mut db: Store, t: u64, text: str, at: u64) {
+    let task = db.tasks[t].id
+    let mission = db.tasks[t].mission
+    let .Some(m) = find_mission(db, mission) else { return }
+    let room = db.missions[m].room
+    let who = db.tasks[t].agent
+    let parent = db.tasks[t].parent
+    db.tasks[t].status = "done"
+    db.tasks[t].result = cut(text, 48000)
+    if parent == 0 {
+        db.missions[m].status = "done"
+        db.missions[m].result = cut(text, 48000)
+        post(mut db, room, mission, who, 0, "result", text, at,task)
+        return
+    }
+    let .Some(p) = find_task(db, parent) else { return }
+    let receiver = db.tasks[p].agent
+    let sender = name_of(db, who)
+    let question = db.tasks[t].kind == "question"
+    post(mut db, room, mission, who, receiver, if question { "reply" } else { "handoff" }, text, at,task)
+    let snippet = evidence(text, if repo_task(db.tasks[t].kind) { 13800 } else { 5500 })
+    db.tasks[p].context.push("\n$sender (task $task) returned: $snippet")
+    for a in db.artifacts {
+        if a.task == task { db.tasks[p].context.push("\nDraft ${a.name} (${a.verified}): ${cut(a.body, 1800)}") }
+    }
+    let outstanding = false
+    for other in db.tasks { if other.parent == parent && !terminal(other.status) { outstanding = true } }
+    if db.tasks[p].status == "blocked" {
+        if !outstanding {
+            db.tasks[p].status = "queued"
+            if parent != task && db.tasks[p].parent == 0 && db.tasks[t].kind=="work" { db.tasks[p].kind = "review" }
+        }
+        observe_child(mut db,p,t,outstanding,at)
+    }
+    refresh(mut db, m)
+}
+
+pub struct Assignment {
+    pub target: u64
+    pub task: str
+}
+
+@derive(std.Json)
+pub struct FileDraft {
+    pub name: str
+    pub body: str
+}
+
+pub struct Reply {
+    pub read:FileQuery=FileQuery {}
+    pub action: str = "done"
+    pub text: str = ""
+    pub tasks: Vec<Assignment> = []
+    pub url: str = ""
+    pub files: Vec<FileDraft> = []
+    pub paths: Vec<str> = []
+    pub topic: str = ""
+    pub fact: str = ""
+}
+
+priv fn can_target(db: Store, t: u64, project: u64, target: u64) -> bool {
+    let .Some(a) = find_agent(db, target) else { return false }
+    if !db.agents[a].active || db.agents[a].project != project { return false }
+    let index = t
+    for _i in 0..6u64 {
+        if db.tasks[index].agent == target { return false }
+        if db.tasks[index].parent == 0 { return true }
+        let .Some(parent) = find_task(db, db.tasks[index].parent) else { return false }
+        index = parent
+    }
+    false
+}
+
+priv fn branch(mut db: Store, t: u64, reply: Reply, at: u64) {
+    let mission = db.tasks[t].mission
+    let .Some(m) = find_mission(db, mission) else { return }
+    let room = db.missions[m].room
+    let .Some(r) = find_room(db, room) else { return }
+    let project = db.rooms[r].project
+    let question = reply.action == "ask"
+    let who = db.tasks[t].agent
+    let parent = db.tasks[t].id
+    let depth = db.tasks[t].depth + 1
+    if db.missions[m].mode == "direct" || depth > 4 || reply.tasks.is_empty() || reply.tasks.len() > 8 ||
+        (question && (!db.settings.questions || reply.tasks.len() != 1)) ||
+        (!question && (!db.settings.delegation || db.tasks[t].parent != 0 || db.missions[m].agent != who)) {
+        escalate(mut db, t, "policy", "The requested handoff is outside your current limits. Give the agent a narrower instruction.", at)
+        return
+    }
+    let targets: Set<u64> = []
+    for item in reply.tasks {
+        if !can_target(db, t, project, item.target) || !targets.insert(item.target) || item.task.trim().is_empty() {
+            escalate(mut db, t, "policy", "I couldn't assign this safely. A recipient is missing, repeated, or already in the chain. How should I proceed?", at)
+            return
+        }
+        for old in db.tasks {
+            if old.parent == parent && old.agent == item.target && old.prompt == item.task {
+                escalate(mut db, t, "policy", "The same request was already answered. Please clarify what needs another pass.", at)
+                return
+            }
+        }
+    }
+    db.tasks[t].status = "blocked"
+    if !reply.text.is_empty() && !question { post(mut db, room, mission, who, 0, "plan", reply.text, at) }
+    for item in reply.tasks {
+        let id = take_id(mut db)
+        let recipient = item.target
+        let body = cut(item.task, 4500)
+        post(mut db, room, mission, who, recipient, if question { "question" } else { "assignment" }, body, at,id)
+        db.tasks.push(Task { id, mission, agent: recipient, parent, depth, at,
+            kind: if question { "question" } else { "work" }, prompt: move body })
+    }
+}
+
+priv fn draft_issue(db: Store, files: Vec<FileDraft>) -> str {
+    if files.is_empty() { return "" }
+    if !db.settings.drafts { return "File creation is disabled. Ask the agent for a text-only response or enable drafts." }
+    if files.len() > 6 { return "This delivery has more than six drafts. Ask for a smaller set." }
+    let names:Set<str>=[]
+    for file in files {
+        if !names.insert(lower(file.name)) { return "Every draft must have a distinct file name." }
+        if !safe_name(file.name) || file.body.len() > 100000 || file.body.trim().is_empty() {
+            return "A draft file is invalid. Request a plain file name and nonempty content under 100 KB."
+        }
+        if lower(file.name).ends_with(".json") && (try std.json.format_pretty(file.body)).is_err() {
+            return "A JSON draft failed validation. Ask the agent to correct it."
+        }
+    }
+    ""
+}
+
+priv fn add_drafts(mut db: Store, task: u64, files: Vec<FileDraft>) -> str {
+    let issue=draft_issue(db,files)
+    if !issue.is_empty() { return move issue }
+    for file in files {
+        let id = take_id(mut db)
+        let verified = if lower(file.name).ends_with(".json") { "JSON parsed" } else { "Text only" }
+        if find_task(db,task) is .Some(i) && file.name==db.tasks[i].web_entry && db.tasks[i].web_result.starts_with("Passed") {
+            verified="Browser · ${db.tasks[i].web_result}"
+        }
+        db.artifacts.push(Artifact { id, task, name: file.name.clone(), body: file.body.clone(), verified: move verified })
+    }
+    ""
+}
+
+pub fn receive(mut db: Store, id: u64, attempt: u64, reply: Reply, at: u64) {
+    let .Some(t) = find_task(db, id) else { return }
+    if db.tasks[t].status != "running" || db.tasks[t].attempts != attempt { return }
+    let mission = db.tasks[t].mission
+    let .Some(m) = find_mission(db, mission) else { return }
+    if terminal(db.missions[m].status) { return }
+    if expired(db.missions[m],at) { let _ = expire_runs(mut db,at); return }
+    let who = db.tasks[t].agent
+    let room = db.missions[m].room
+    if at >= db.tasks[t].at { db.tasks[t].elapsed += at - db.tasks[t].at }
+    if db.tasks[t].kind=="visual" { end_visual(mut db,t,"missing","Invalid visual reply.",at);return }
+    if reply.action=="read_attachment" {
+        request_inspection(mut db,t,reply,at)
+    } else if reply.action == "delegate" || reply.action == "ask" {
+        branch(mut db, t, reply, at)
+    } else if reply.action == "owner" || reply.action == "approval" {
+        let question = if reply.text.trim().is_empty() { "What should I do next?" } else { reply.text.clone() }
+        escalate(mut db, t, "question", question, at)
+    } else if repo_task(reply.action) {
+        queue_repo(mut db,t,m,reply,at)
+    } else if reply.action == "browse" {
+        let .Some(a) = find_agent(db, who) else { return }
+        if !allowed_page(db.settings, db.agents[a], reply.url) {
+            escalate(mut db, t, "policy", "Web access is unavailable for this agent or domain. Provide a source excerpt or enable this host in Settings.", at)
+            return
+        }
+        if db.tasks[t].context.contains(reply.url) {
+            escalate(mut db, t, "policy", "This page has already been retrieved. What additional evidence should I look for?", at)
+            return
+        }
+        let child = take_id(mut db)
+        let depth = db.tasks[t].depth + 1
+        db.tasks[t].status = "blocked"
+        db.tasks.push(Task { id: child, mission, agent: who, parent: id, depth, at, kind: "browser", prompt: reply.url.clone() })
+        post(mut db, room, mission, who, 0, "browser", reply.url, at)
+    } else if reply.action == "done" && !reply.text.trim().is_empty() {
+        if needs_web_receipt(db,m,t,reply) {
+            escalate(mut db,t,"verification","A browser check is still required for this delivery. Return it to the developer for verification.",at)
+            return
+        }
+        if db.tasks[t].parent==0 && db.missions[m].verification.starts_with("Failed") {
+            escalate(mut db,t,"verification","The latest repository checks failed. Ask the developer to fix the failures or stop this run.",at)
+            return
+        }
+        let error = add_drafts(mut db, id, reply.files)
+        if !error.is_empty() { escalate(mut db, t, "policy", error, at); return }
+        if !reply.fact.is_empty() { let _=suggest_note(mut db,id,reply.topic,reply.fact,at) }
+        finish(mut db, t, reply.text, at)
+    } else {
+        escalate(mut db, t, "policy", "The provider returned an empty or unsupported action. Please clarify the next step.", at)
+    }
+}

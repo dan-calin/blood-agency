@@ -1,0 +1,357 @@
+namespace studio
+
+priv const INLINE_EDIT:u64=262144
+priv const FILE_PAGE:u64=10
+
+priv fn report_kind(f:agency.Attachment) -> str {
+    if f.mime=="application/zip" { "ZIP directory" } else { "Binary preview" }
+}
+
+priv struct Preview {
+    digest:str
+    image_id:ui.ImageId
+    w:f32
+    h:f32
+}
+
+priv fn preview_index(s:State,f:agency.Attachment) -> Option<u64> {
+    for i in 0..s.previews.len() {
+        if s.previews[i].digest==f.digest { return .Some(i) }
+    }
+    .None
+}
+
+priv fn upload_previews(mut s:State,mut window:ui.Window) needs {ui.WindowHost,std.sys.Fs} {
+    for f in s.preview_requests {
+        if preview_index(s,f).is_some() || f.size>67108864 { continue }
+        let data:Vec<u8>=[]
+        for p in s.picks { if p.file.digest==f.digest { data=agency.picked_data(p);break } }
+        if data.is_empty() { data=agency.attachment_data(s.rt.home,f) }
+        let .Ok(src)=try image.decode(data,image.Caps {max_pixels:25000000}) else { continue }
+        let w=src.w.to_u64()
+        let h=src.h.to_u64()
+        if w==0 || h==0 { continue }
+        let longest=std.num.max<u64>(w,h)
+        let key=ui.ImageId.none()
+        if longest>1280 {
+            let width=std.num.max<u64>(1,w*1280/longest)
+            let height=std.num.max<u64>(1,h*1280/longest)
+            let .Ok(small)=try image.resize(src,width.to_u32(),height.to_u32()) else { continue }
+            key=window.upload_image(small.pixels,width,height)
+        } else { key=window.upload_image(src.pixels,w,h) }
+        if key.is_none() { continue }
+        if s.previews.len()>=8 && s.previews.try_remove(0) is .Some(first) { window.release_image(first.image_id) }
+        s.previews.push(Preview {digest:f.digest.clone(),image_id:key,w:w.to_f32(),h:h.to_f32()})
+    }
+    s.preview_requests=[]
+}
+
+priv fn attachment_icon(s:State,mut v:ui.View<Msg>,file:agency.Attachment) {
+    if preview_index(s,file) is .Some(index) {
+        let p=s.previews[index]
+        let scale=28.0/std.num.max<f32>(p.w,p.h)
+        v.image("thumb",ui.Size {w:p.w*scale,h:p.h*scale},p.image_id)
+        v.describe_image(file.name)
+    } else { icon(mut v,"type",if file.mime.starts_with("image/") { "picture" } else { "document" },ROSE) }
+}
+
+priv fn picture_fields(s:State,mut v:ui.View<Msg>) {
+    let file=s.pending_file
+    let bg=panel(mut v,BG,10.0,LINE)
+    v.col("preview",ui.Box {align:.Center,justify:.Center,pad:ui.Insets.all(10.0),style:bg}) { mut v =>
+        if preview_index(s,file) is .Some(index) {
+            let p=s.previews[index]
+            let scale=std.num.min<f32>(1.0,std.num.min<f32>(688.0/p.w,435.0/p.h))
+            v.image("picture",ui.Size {w:p.w*scale,h:p.h*scale},p.image_id)
+            v.describe_image(file.name)
+        } else { paragraph(mut v,"unable","A preview is unavailable. Check that the image is readable and under 25 megapixels and 64 MB.",14.0,MUTE) }
+    }
+    v.row("meta",ui.Box {align:.Center,gap:10.0}) { mut v =>
+        label(mut v,"size","${file.mime}  ·  ${agency.file_size(agency.source_bytes(file))}",13.0,MUTE)
+        v.space()
+        if s.form.id!=0 { button(mut v,"show","Show in folder",act("show-attachment")) }
+        button(mut v,"done","Done",act("cancel"),true)
+    }
+}
+
+priv fn add_path(mut s:State,path:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let item=agency.pick_file(path,agency.bytes_left(s.picks))
+    add_local(mut s,move item)
+}
+
+priv fn add_local(mut s:State, move item:agency.Picked) {
+    let meta=item.file.clone()
+    let issue=agency.add_pick(mut s.picks,move item)
+    if !issue.is_empty() { s.error=issue.clone();return }
+    if meta.mime.starts_with("image/") && s.preview_requests.len()<8 && meta.size<=agency.MAX_TEXT { s.preview_requests.push(meta.clone()) }
+}
+
+// TextField is a single-line control. Keep a separate raw value so edits
+// never flatten an attachment's paragraphs or tabs. Only presentation uses
+// spaces. One byte per ASCII control keeps the selection offsets identical.
+priv fn review_text(raw:str) -> str { raw.replace("\r\n","\n").replace("\t","    ") }
+
+priv fn shown_line(raw:str) -> str {
+    raw.replace("\r"," ").replace("\n"," ").replace("\t"," ")
+}
+
+priv fn prepare_editor(mut field:ui.TextField,raw:str) {
+    if field.value==raw { return }
+    field.set(raw)
+    field.value=raw.clone()
+    field.selection=ui.FieldSelection {anchor:raw.len(),caret:raw.len()}
+}
+
+priv fn compose_field(mut v:ui.View<Msg>,field:ui.TextField,key:str,hint:str,raw:str) {
+    let st=v.style(ui.Style {
+        bg:.Some(col(CARD)),pad:ui.Insets.xy(1.0,5.0),radius:7.0,
+        font:ui.Font.sized(15.0,0),color:.Some(col(if raw.is_empty() { MUTE } else { TEXT })),
+        caret_ink:.Some(col(ROSE))
+    })
+    let view=ui.TextField {rev:field.rev,selection:field.selection,value:shown_line(raw)}
+    if raw!=field.value {
+        view.rev+=1
+        view.selection=ui.FieldSelection {anchor:raw.len(),caret:raw.len()}
+    }
+    v.text_field(key,hint,view,ui.FieldSpec {h:.Fixed(38.0),style:st}) { move change =>
+        .Edit {change:move change}
+    }
+    let paste="paste-message"
+    v.on_key(.Char {ch:'v'},ui.Mods {cmd:true,ctrl:true},act(paste))
+    // Physical Control is the primary command modifier on both Blood hosts.
+    // Claim paste before the field can collapse CR/LF and tabs to spaces.
+    v.on_key(.Char {ch:'v'},ui.Mods {cmd:true},act(paste))
+}
+
+// Ctrl+V bypasses the stock single-line paste so we can keep tabs, line
+// breaks and files. Use the same live selection as Copy, typing and Delete.
+priv fn capture_paste_selection(mut s:State,scene:ui.Scene<Msg>) {
+    let id=ui.key("root").child("agency").child("main").child("work").child("chat").child("dock").child("composer").child("message")
+    let .Some(sel)=scene.field_cursor(id) else { return }
+    prepare_editor(mut s.entry,s.draft)
+    s.entry.select(sel.anchor,sel.caret)
+}
+
+priv fn apply_edit(mut s:State,edit:ui.FieldChange) {
+    if s.read_only || !s.form.page.is_empty() || s.page!="chat" || agency.voice_busy(s.voice) { return }
+    prepare_editor(mut s.entry,s.draft)
+    if (edit.operation is .Paste || edit.operation is .Commit) && agency.long_message(edit.text) {
+        if edit.basis is .Some(rev) && rev!=s.entry.rev { return }
+        s.entry.select(edit.selection.anchor,edit.selection.caret)
+        paste_text(mut s,edit.text)
+        return
+    }
+    let _=s.entry.apply_change(edit)
+    s.draft=s.entry.value.clone()
+}
+
+priv fn paste_inline(mut field:ui.TextField,raw:str) {
+    let begin=field.selection.start()
+    let before=field.rev
+    let shown=shown_line(raw)
+    let formatted=shown!=raw && ui.field_single_line(shown)==shown
+    // Replacing spaces with line breaks can look unchanged. Force a real
+    // undo step in that case, while keeping the same byte offsets.
+    let inserted=if formatted && field.selected()==shown { "_" } else { shown.clone() }
+    let _=field.paste(inserted)
+    if formatted && field.rev!=before {
+        let end=begin+inserted.len()
+        let value=field.value[0..begin].clone()
+        value.push(raw)
+        value.push(field.value[end..field.value.len()])
+        field.value=move value
+        if inserted.len()!=raw.len() { field.select(begin+raw.len(),begin+raw.len()) }
+    }
+}
+
+priv fn paste_text(mut s:State,raw:str) {
+    if s.read_only || raw.is_empty() { return }
+    if raw.len()>agency.MAX_TEXT || raw.contains("\u{0}") { s.error="Paste up to 20 MB of UTF-8 text.";return }
+    prepare_editor(mut s.entry,s.draft)
+    if agency.long_message(raw) {
+        let name="Pasted text.txt"
+        for n in 2..s.picks.len()+2 {
+            let exists=for p in s.picks { if p.file.name==name { break true } } else { false }
+            if !exists { break }
+            name="Pasted text $n.txt"
+        }
+        let issue=agency.add_pick(mut s.picks,agency.picked(name,std.bytes.of_str(raw),true))
+        if !issue.is_empty() { s.error=issue.clone();return }
+        if s.entry.selection.start()!=s.entry.selection.end() { let _=s.entry.cut() }
+    } else { paste_inline(mut s.entry,raw) }
+    s.draft=s.entry.value.clone()
+}
+
+priv fn show_in_field(mut s:State,i:u64) {
+    if i>=s.picks.len() || !s.picks[i].file.owner_text || !s.form.page.is_empty() { return }
+    if s.picks[i].file.size+s.draft.len()>INLINE_EDIT {
+        s.form=Form {page:"reader",name:s.picks[i].file.name.clone(),body:std.text.from_utf8_slice(s.picks[i].data) ?? "",kind:agency.file_size(s.picks[i].file.size)}
+        return
+    }
+    let .Ok(raw)=try std.text.from_utf8_slice(s.picks[i].data) else { s.error="Could not open the pasted text.";return }
+    let text=s.draft.clone()
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    text.push(raw)
+    if text.len()>agency.MAX_TEXT { s.error="The combined text exceeds 20 MB. Edit the attachment separately.";return }
+    s.draft=move text
+    prepare_editor(mut s.entry,s.draft)
+    let _=s.picks.try_remove(i)
+    s.focus="message"
+}
+
+priv fn pasted_card(s:State,mut v:ui.View<Msg>,i:u64) {
+    let p=s.picks[i]
+    let raw=p.file.name.clone()
+    let end=std.num.min<u64>(p.data.len(),128)
+    for skip in 0..std.num.min<u64>(4,end) {
+        if (try std.text.from_utf8_slice(p.data.view_of()[0..end-skip])) is .Ok(text) { raw=move text;break }
+    }
+    let link_text=if p.file.size+s.draft.len()>INLINE_EDIT { "Read pasted text" } else { "Show in text field" }
+    let title=shown_line(agency.cut(raw,96)).trim()
+    let st=panel(mut v,SOFT,10.0,0x39393f)
+    v.row("pick-$i",ui.Box {style:st,w:.Fixed(232.0),h:.Fixed(56.0),align:.Center,gap:8.0,pad:ui.Insets.xy(6.0,0.0)}) { mut v =>
+        let tile=hover(mut v,BG,8.0)
+        v.row("view",ui.Box {w:.Fixed(42.0),h:.Fixed(42.0),justify:.Center,align:.Center,style:tile}) { mut v =>
+            icon(mut v,"doc","document",SUB)
+        }
+        v.on_click(act("preview-pick",i))
+        v.describe_click_label("Preview ${p.file.name}")
+        v.col("details",ui.Box {gap:1.0,justify:.Center}) { mut v =>
+            let title_style=style(mut v,12.5,TEXT,ui.FACE_SEMIBOLD)
+            v.text_box("title",if title.is_empty() { p.file.name } else { title },.Fill,.Fixed(17.0),title_style)
+            v.on_click(act("preview-pick",i))
+            v.describe_click_label("Edit ${p.file.name}")
+            let link=hover(mut v,SOFT,4.0)
+            v.row("show",ui.Box {style:link,h:.Fixed(20.0),gap:3.0,align:.Center}) { mut v =>
+                label(mut v,"label",link_text,12.0,SUB)
+                icon(mut v,"next","right",MUTE)
+            }
+            v.on_click(act("inline-pick",i))
+            v.describe_click_label(link_text)
+        }
+        icon_btn(mut v,"remove","close",act("remove-pick",i),MUTE,"Remove ${p.file.name}")
+    }
+}
+
+priv fn pick_row(s:State,mut v:ui.View<Msg>,i:u64,short:bool) {
+    let file=s.picks[i].file
+    if short && file.owner_text { pasted_card(s,mut v,i);return }
+    let st=panel(mut v,if short { BG } else { CARD },8.0,LINE)
+    v.row("pick-$i",ui.Box {style:st,h:.Fixed(40.0),align:.Center,gap:4.0,pad:ui.Insets.xy(5.0,0.0)}) { mut v =>
+        let button=hover(mut v)
+        v.row("view",ui.Box {h:.Fill,style:button,align:.Center,gap:8.0,pad:ui.Insets.xy(6.0,0.0)}) { mut v =>
+            attachment_icon(s,mut v,file)
+            label(mut v,"name",agency.compact(file.name,if short { 19 } else { 36 }),13.0,SUB,ui.FACE_MEDIUM)
+            v.space()
+            if !short || s.picks.len()==1 { label(mut v,"size",agency.file_size(file.size),12.0,MUTE) }
+        }
+        v.on_click(act("preview-pick",i))
+        v.describe_click_label("Preview ${file.name}")
+        icon_btn(mut v,"remove","close",act("remove-pick",i),MUTE,"Remove ${file.name}")
+    }
+}
+
+priv fn composer_files(s:State,mut v:ui.View<Msg>) {
+    if s.picks.is_empty() { return }
+    v.row("attached",ui.Box {align:.Center,gap:8.0}) { mut v =>
+        pick_row(s,mut v,0,true)
+        if s.picks.len()==2 { pick_row(s,mut v,1,true) }
+        if s.picks.len()>2 { button(mut v,"more","+${s.picks.len()-1} files",act("form-attachments")) }
+        if s.picks.len()==1 && s.picks[0].file.owner_text { v.space() }
+    }
+}
+
+priv fn attachment_fields(s:State,mut v:ui.View<Msg>) {
+    v.row("choose",ui.Box {align:.Center,gap:10.0}) { mut v =>
+        button(mut v,"file","Choose files",act("choose-files"),true)
+        button(mut v,"clipboard","Paste",act("paste-image"))
+        if s.voice_ok { button(mut v,"audio","Choose audio",act("voice-file")) }
+        v.space()
+        label(mut v,"count","${agency.file_size(agency.MAX_BATCH-agency.bytes_left(s.picks))} / 1 GB",12.5,MUTE)
+    }
+    paragraph(mut v,"types","Drop files on the chat or use Ctrl+V. Agents can inspect ZIPs and binary files. PDF and DOCX text is extracted on this device.",13.5,SUB)
+    if s.voice_ok { paragraph(mut v,"audio","Choose audio to transcribe a WAV, MP3 or FLAC into the draft.",13.0,MUTE) }
+    paragraph(mut v,"limits","1 GB per message. Any number of images. Up to 500 MB per PDF or DOCX and 20 MB per text file or extract.",13.0,MUTE)
+    if !s.picks.is_empty() {
+        v.col("files",ui.Box {gap:6.0}) { mut v =>
+            file_pages(mut v,s.form.section,s.picks.len())
+            let start=s.form.section*FILE_PAGE
+            for i in start..std.num.min<u64>(s.picks.len(),start+FILE_PAGE) { pick_row(s,mut v,i,false) }
+        }
+    }
+    let audience=if s.mode=="direct" { "Only the selected agent receives these files." } else { "Your lead and delegated agents can receive these files through their configured providers." }
+    paragraph(mut v,"privacy","$audience A local copy is saved when you send.",13.0,MUTE)
+    v.row("path",ui.Box {align:.Center,gap:8.0}) { mut v =>
+        input(mut v,"endpoint","Or paste a local file path",s.form.endpoint)
+        button(mut v,"attach","Add",act("attach-path"))
+    }
+    v.row("footer",ui.Box.row(8.0)) { mut v =>
+        v.space()
+        button(mut v,"finish","Done",act("cancel"))
+    }
+}
+
+priv fn has_caption(p:agency.Post) -> bool {
+    p.files.is_empty() || (p.body!="See my message in Message.txt." && p.body!="Review the attached files.")
+}
+
+// Never put an internal attachment prompt on the owner's clipboard. Only
+// expand text the owner typed or pasted. Other files have their own reader.
+priv fn copied_message(home:str,p:agency.Post) -> Option<str> needs {std.sys.Fs} {
+    let text=if has_caption(p) { p.body.clone() } else { "" }
+    for f in p.files {
+        if !f.owner_text { continue }
+        let data=agency.attachment_data(home,f)
+        if data.is_empty() { return .None }
+        let .Ok(value)=try std.text.from_utf8_slice(data) else { return .None }
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(value)
+    }
+    if text.is_empty() {
+        for f in p.files {
+            if !text.is_empty() { text.push("\n") }
+            text.push(f.name)
+        }
+    }
+    .Some(move text)
+}
+
+priv fn file_pages(mut v:ui.View<Msg>,page:u64,count:u64,recipients:bool=false) {
+    if count<=FILE_PAGE { return }
+    let pages=(count+FILE_PAGE-1)/FILE_PAGE
+    let what=if recipients { "recipients" } else { "files" }
+    let action=if recipients { "recipient-page" } else { "file-page" }
+    v.row(if recipients { "recipient-pages" } else { "file-pages" },ui.Box {align:.Center,gap:9.0}) { mut v =>
+        label(mut v,"index","$count $what  ·  Page ${page+1} of $pages",13.0,SUB)
+        v.space()
+        if page>0 { button(mut v,"previous","Previous",act(action,page-1)) }
+        if page+1<pages { button(mut v,"next","Next",act(action,page+1)) }
+    }
+}
+
+priv fn attached_fields(s:State,mut v:ui.View<Msg>) {
+    for p in s.db.posts {
+        if p.id==s.form.id && p.room==s.room { posted_files(s,mut v,p,true);break }
+    }
+    button(mut v,"done","Done",act("cancel"),true)
+}
+
+priv fn posted_files(s:State,mut v:ui.View<Msg>,p:agency.Post,all:bool=false) {
+    if all { file_pages(mut v,s.form.section,p.files.len()) }
+    let start=if all { s.form.section*FILE_PAGE } else { 0 }
+    let limit=if all { FILE_PAGE } else { 4 }
+    for i in start..std.num.min<u64>(p.files.len(),start+limit) {
+        let file=p.files[i]
+        let st=hover(mut v,RAIL,8.0,LINE)
+        v.row("file-$i",ui.Box {max_w:380.0,align:.Center,h:.Fixed(46.0),gap:10.0,style:st,pad:ui.Insets.xy(12.0,0.0)}) { mut v =>
+            attachment_icon(s,mut v,file)
+            label(mut v,"name",agency.compact(file.name,26),13.5,TEXT,ui.FACE_MEDIUM)
+            v.space()
+            label(mut v,"size",agency.file_size(file.size),12.0,MUTE)
+            icon(mut v,"open","expand",DIM)
+        }
+        v.on_click(act("posted-$i",p.id))
+        v.describe_click_label("Open ${file.name}")
+    }
+    if !all && p.files.len()>limit { button(mut v,"all-files","View all ${p.files.len()} files",act("attached-files",p.id)) }
+}

@@ -1,0 +1,64 @@
+namespace studio
+
+test "expanded editor keeps lines and graphemes, undo, selection, modal shortcuts and cancel" {
+    let s=initial(agency.agency_store(),"testing",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    s.draft="Before"
+    open_form(mut s,"draft",0)
+    frame(mut scene,s)
+    let field=ui.key("root").child("dialog").child("modal-draft").child("body").child("field-body").child("input").child("body")
+    assert click_node(mut scene,mut s,field)
+    assert s.writing.focused
+    let ctrl=ui.Mods {cmd:true,ctrl:true}
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'a'},mods:ctrl})
+    input_event(mut scene,mut s,.Commit {text:"Echipă 🧑‍💻"})
+    input_event(mut scene,mut s,.Key {key:.Backspace})
+    assert s.form.body=="Echipă "
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    input_event(mut scene,mut s,.Commit {text:"A doua linie"})
+    assert s.form.body=="Echipă \nA doua linie" && s.form.page=="draft" && s.draft=="Before"
+    input_event(mut scene,mut s,.Key {key:.Home})
+    input_event(mut scene,mut s,.Key {key:.Up})
+    input_event(mut scene,mut s,.Key {key:.Right,mods:ui.Mods {shift:true}})
+    input_event(mut scene,mut s,.Commit {text:"e"})
+    assert s.form.body=="echipă \nA doua linie"
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'z'},mods:ctrl})
+    assert s.form.body=="Echipă \nA doua linie"
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'y'},mods:ctrl})
+    assert s.form.body=="echipă \nA doua linie"
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.form.page.is_empty() && s.draft=="Before" && s.db.missions.is_empty()
+    assert s.writing.doc.len()==0
+}
+
+test "multi-line paste, scrolling, pointer selection and save keep the original UTF-8" {
+    let s=initial(agency.agency_store(),"testing",100)
+    open_form(mut s,"draft",0)
+    prepare_writing(mut s)
+    let lines="Luni\r\nMarți\nMiercuri\nJoi\nVineri\nSâmbătă\nDuminică"
+    s.writing.rows=3
+    writing_insert(mut s,lines)
+    assert s.writing.top>0 && s.writing.caret==lines.len()
+    writing_key(mut s,.Home,ui.Mods {cmd:true})
+    assert s.writing.top==0
+    writing_hit(mut s.writing,s.form.body,WRITE_PAD+8.0,WRITE_PAD,8.0,false,1)
+    writing_hit(mut s.writing,s.form.body,WRITE_PAD+16.0,WRITE_PAD+WRITE_H,8.0,true,0)
+    assert s.form.body[s.writing.anchor..s.writing.caret]=="uni\r\nMa"
+    writing_insert(mut s,"a\nla\n")
+    assert s.form.body.starts_with("La\nla\nrți")
+    writing_key(mut s,.Char {ch:'z'},ui.Mods {cmd:true})
+    commit_form(mut s)
+    assert s.draft==lines && s.form.page.is_empty() && s.db.missions.is_empty()
+}
+
+test "soft wraps never split UTF-8 clusters, tabs, hard breaks or blank lines" {
+    let body="Ab 👩‍💻\n\nC\tD"
+    let first=writing_line(body,0,3)
+    let second=writing_line(body,first.next,3)
+    assert body[first.start..first.end]=="Ab " && body[second.start..second.end]=="👩‍💻"
+    let third=writing_line(body,second.next,3)
+    assert third.start==third.end && third.next>third.end
+    assert writing_previous(body,third.next,3)==third.start
+    assert writing_previous(body,third.start,3)==second.start
+    assert writing_previous(body,second.start,3)==first.start
+}

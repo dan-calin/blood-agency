@@ -1,0 +1,118 @@
+namespace studio
+
+priv const INTRO_NS:u64=2_150_000_000
+
+// Count from the first presented frame. This clock only moves forward and
+// isn't tied to the active room, to focus, or to the looping welcome mark.
+priv fn advance_intro(mut s:State,started:u64,now:u64) -> u64 {
+    if s.intro_ns>=INTRO_NS { return started }
+    if started==0 { return now }
+    if now>started { s.intro_ns=std.num.min<u64>(now-started,INTRO_NS) }
+    started
+}
+
+priv fn ember(mut v:ui.View<Msg>,x:f32,y:f32,r:f32,color:ui.Color,alpha:f32) {
+    if alpha<0.012 || r<0.35 { return }
+    let _=v.paint_rect(ui.PaintRect {
+        at:ui.Rect.new(x-r,y-r,r*2.0,r*2.0)
+        fill:color.with_alpha(std.num.min<f32>(1.0,alpha))
+        radius:r
+    })
+}
+
+// Both sizes use the same cutout, gradient and light sweep. One pixel on
+// the terminal maps to the same logo space via agency.blood_ink.
+priv fn drop_pixel(mut v:ui.View<Msg>,px:f32,py:f32,x:f32,y:f32,r:f32,glint:f32,alpha:f32) {
+    let shade=(x*0.70+y*0.30)/26.0
+    let edge=ui.Color.mix_srgb(col(0xff485f),col(0xb00931),shade)
+    let band=(shade*0.98+0.16-1.30*glint).abs()
+    let shine=1.0-agency.intro_ease(0.0,0.20,band)
+    let tone=ui.Color.mix_srgb(edge,col(0xff8290),0.62*shine)
+    ember(mut v,px,py,r+0.12*shine,tone,alpha)
+}
+
+@derive(Copy)
+priv struct Waterline {
+    mid:f32=220.0
+    y:f32=194.0
+    scale:f32=1.0
+    depth:f32=0.124
+}
+
+// Two impulses travel out across the surface, at lift-off and on return.
+// Fixed angular samples give each dot a continuous path even at low fps.
+priv fn ripple(mut v:ui.View<Msg>,age:f32,gain:f32,water:Waterline=Waterline {}) {
+    if age<=0.0 || age>=1.0 { return }
+    let radius=water.scale*(8.0+177.0*(1.0-(1.0-age)*(1.0-age)))
+    let alpha=gain*agency.intro_ease(0.0,0.10,age)*(1.0-agency.intro_ease(0.14,0.98,age))
+    for i in 0..116u64 {
+        let a=i.to_f32()*6.2831853/116.0
+        let side=std.f32.cos(a)
+        let depth=std.f32.sin(a)
+        let highlight=(1.0-0.55*side*side)*(0.76+0.24*depth)
+        let wobble=std.f32.sin(a*5.0+age*4.0)*(1.0-age)*agency.intro_ease(0.0,0.16,age)
+        let color=ui.Color.mix_srgb(col(0xc00c32),col(0xff455f),highlight)
+        ember(mut v,water.mid+side*radius,water.y+depth*radius*water.depth+wobble*water.scale,
+            (0.8+0.32*highlight)*std.num.max<f32>(0.63,water.scale),color,alpha*highlight)
+    }
+}
+
+priv fn spray(mut v:ui.View<Msg>,age:f32,impact:bool) {
+    for i in 0..26u64 {
+        let seed=((i*41+11)%29).to_f32()/29.0
+        let speed=((i*31+5)%37).to_f32()/37.0
+        let u=(age-0.18*seed)/(0.56+0.43*speed)
+        if u<=0.0 || u>=1.0 { continue }
+        let side=if i%2==0 { -1.0f32 } else { 1.0f32 }
+        let height=if impact { 6.0+19.0*seed } else { 12.0+63.0*seed }
+        let x=220.0+side*(6.0+seed*18.0+u*(34.0+speed*78.0))
+        let y=194.0-height*4.0*u*(1.0-u)
+        let opacity=agency.intro_ease(0.0,0.12,u)*(1.0-agency.intro_ease(0.50,1.0,u))
+        ember(mut v,x,y,0.76+0.55*speed,col(0xff3454),opacity*(0.34+0.54*speed))
+    }
+}
+
+priv fn rising_mark(mut v:ui.View<Msg>,t:f32,pose:agency.IntroPose) {
+    let scale=4.05
+    let breathe=2.6*std.f32.sin((t-0.24)*11.0)
+    for j in 0..46u64 {
+        let y=0.375+j.to_f32()*0.65
+        for i in 0..41u64 {
+            let x=13.0+(i.to_f32()-20.0)*0.65
+            if !agency.blood_ink(x,y) { continue }
+            // Each point begins and ends on the water, with a slightly
+            // different delay. The lattice holds still through the glint.
+            let seed=((i*79+j*37+i*j*17+21)%113).to_f32()/113.0
+            let lag=0.09*seed+0.07*y/30.0
+            let rise=agency.intro_ease(0.015+lag,0.27+lag,t)
+            let fall=agency.intro_ease(0.52+lag,0.76+lag,t)
+            let lift=rise*(1.0-fall)
+            if lift<0.002 { continue }
+            let scatter=1.0-lift
+            let px=220.0+(x-13.0)*scale*(1.0-0.50*scatter)+(seed-0.5)*scatter*66.0
+            let py=194.0-lift*(153.0-y*scale+breathe)+scatter*(seed-0.5)*4.0
+            let alpha=pose.ink*agency.intro_ease(0.0,0.54,lift)
+            drop_pixel(mut v,px,py,x,y,0.68+0.49*lift,pose.shine,alpha)
+        }
+    }
+}
+
+priv fn intro(mut v:ui.View<Msg>,ns:u64) {
+    let t=ns.to_f32()/INTRO_NS.to_f32()
+    let pose=agency.intro_pose(t)
+    let cover=v.style(ui.Style {bg:.Some(ui.Color.from_rgb(BG,pose.veil)),overlay:true,blocks_input:true})
+    v.col("intro",ui.Box {h:.Fill,align:.Center,justify:.Center,style:cover}) { mut v =>
+        v.key(.Escape,ui.Mods {},act("dismiss-intro"))
+        v.row("ink",ui.Box.fixed(440.0,260.0)) { mut v =>
+            ripple(mut v,t/0.62,1.0)
+            ripple(mut v,(t-0.085)/0.54,0.61)
+            ripple(mut v,(t-0.20)/0.50,0.42)
+            ripple(mut v,(t-0.625)/0.30,pose.ink)
+            ripple(mut v,(t-0.705)/0.25,pose.ink*0.84)
+            spray(mut v,(t-0.095)/0.45,false)
+            spray(mut v,(t-0.697)/0.17,true)
+            rising_mark(mut v,t,pose)
+        }
+    }
+    v.on_click(act("dismiss-intro"))
+}

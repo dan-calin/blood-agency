@@ -1,0 +1,94 @@
+namespace agency
+
+test "each preset provisions a real team, leaves permissions off and only applies once" {
+    let db=agency_store()
+    db.settings.default_provider=3
+    let keys=preset_keys()
+    assert keys.len()==8
+    for key in keys {
+        let spec=team_preset(key)
+        assert spec.key==key && !spec.focus.is_empty()
+        let id=project_edit(mut db,0,10,spec.name,"test brief",key).id
+        assert id>0
+        let project=db.projects[db.projects.len()-1]
+        assert project.id==id && project.preset==key
+        assert room_for(db,id)>0
+        let total:u64=0
+        let leader:u64=0
+        for a in db.agents {
+            if a.project!=id { continue }
+            assert a.active && a.provider==3 && !a.browser && !a.skills.is_empty()
+            for skill in a.skills { assert has_skill(db,skill) }
+            if a.id==project.lead {
+                assert a.dept==0 && a.role==spec.lead && a.instructions.contains(spec.focus)
+                leader+=1
+            } else {
+                assert dept_belongs(db,a.dept,id)
+                let person=spec.members[total-1]
+                assert a.role==person.role && a.instructions==person.instructions
+            }
+            total+=1
+        }
+        assert leader==1 && total==spec.members.len()+1
+        assert (key=="lead" && total==1) || (key!="lead" && total==5)
+        let last=db.agents.len()-1
+        db.agents[last].provider=2
+        let next=db.next_id
+        assert project_edit(mut db,id,10,"Edited $key","New brief","mixed").id==id
+        assert db.next_id==next && db.agents[last].provider==2
+        assert db.projects[db.projects.len()-1].preset==key
+    }
+    let next=db.next_id
+    assert project_edit(mut db,0,10,"No matching preset","","unknown").id==0
+    assert db.next_id==next
+    assert valid_store(std.json.decode<Store>(std.json.encode(db))?)
+}
+
+test "deleting a department is scoped and keeps identities, paused agents and assignments" {
+    let db=agency_store()
+    let other=new_project(mut db,10,"Other","","lead")
+    let foreign=department_create(mut db,other,"Mobile").id
+    let empty=department_create(mut db,100,"Test").id
+    assert delete_department(mut db,empty).id==empty
+    assert department_create(mut db,100,"Test").id>empty
+    let dm=room_create(mut db,100,104,"Private").id
+    let run=start(mut db,dm,104,"direct","Continue",1).id
+    db.agents[0].dept=103
+    db.agents[1].active=false
+    let before=std.json.encode(db)
+    assert delete_department(mut db,0).id==0
+    assert delete_department(mut db,103,103).id==0
+    assert delete_department(mut db,103,foreign).id==0
+    assert std.json.encode(db)==before
+    assert delete_department(mut db,103,105).id==103
+    assert db.agents[0].dept==105 && db.agents[1].dept==105 && !db.agents[1].active
+    assert db.agents[1].skills[0]==12 && db.rooms[db.rooms.len()-1].direct==104
+    assert db.missions[0].id==run && db.tasks[0].agent==104
+    assert delete_department(mut db,105).id==105
+    assert db.agents[0].dept==0 && db.agents[1].dept==0 && db.agents[2].dept==0
+    assert db.projects[0].lead==102 && valid_store(db)
+}
+
+test "closing a DM preserves its exact recipient, decisions and live work across reload" {
+    let db=agency_store()
+    let dm=room_create(mut db,100,104,"First").id
+    let sibling=room_create(mut db,100,104,"Second").id
+    let id=start(mut db,dm,0,"team","Existing task",100).id
+    let work=claim(mut db,110)
+    assert set_chat_closed(mut db,101,true).id==0
+    assert set_chat_closed(mut db,dm,true).id==dm
+    assert start(mut db,dm,104,"direct","Invalid",130).id==0
+    assert db.missions.len()==1 && db.missions[0].id==id && db.tasks[0].status=="running"
+    receive(mut db,work,1,Reply {action:"owner",text:"Which market?"},140)
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(copy) && pending(copy)==1
+    assert copy.rooms[1].archived && copy.rooms[2].id==sibling && !copy.rooms[2].archived
+    let q=copy.inbox[0].id
+    assert answer(mut copy,q,"Romania",150).error.is_empty()
+    assert claim(mut copy,160)==work
+    receive(mut copy,work,2,Reply {text:"All done"},170)
+    assert copy.rooms[1].archived && copy.missions[0].result=="All done"
+    assert set_chat_closed(mut copy,dm,false).id==dm
+    assert !copy.rooms[1].archived && copy.rooms[1].direct==104 && copy.posts[0].body=="Existing task"
+    assert valid_store(copy)
+}

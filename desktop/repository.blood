@@ -1,0 +1,63 @@
+namespace studio
+
+priv fn repo_fields(s: State, mut v: ui.View<Msg>) {
+    let f=s.form
+    paragraph(mut v,"intro","Each run starts from the latest local commit when the developer requests code. Changes stay in a separate Git copy with no remote.",13.5,SUB)
+    v.col("folder",ui.Box { gap:7.0 }) { mut v =>
+        label(mut v,"name","Local Git folder",13.0,SUB,ui.FACE_MEDIUM)
+        v.row("picker",ui.Box.row(8.0)) { mut v =>
+            input(mut v,"endpoint","Absolute repository path",f.endpoint)
+            if std.os.target() is .Windows { button(mut v,"choose","Browse",act("browse-repo")) }
+        }
+    }
+    v.col("developer",ui.Box { gap:7.0 }) { mut v =>
+        label(mut v,"title","Assigned developer",13.0,SUB,ui.FACE_MEDIUM)
+        subgroup(mut v,"select",agency.name_of(s.db,f.parent),f.menu=="developer",act("menu-developer"))
+        if f.menu=="developer" {
+            for a in s.db.agents {
+                if a.project==s.project && a.active { choice(mut v,"member-${a.id}","${agency.compact(a.name,16)}  ·  ${agency.compact(a.role,26)}",f.parent==a.id,act("parent",a.id)) }
+            }
+        }
+        paragraph(mut v,"notice","The developer’s provider receives requested source text. Reports and excerpts may be shared with the lead. Keep sensitive files out of the repository.",12.5,MUTE)
+    }
+    v.col("checks",ui.Box { gap:8.0 }) { mut v =>
+        label(mut v,"title","After each change",13.0,SUB,ui.FACE_MEDIUM)
+        v.row("choices",ui.Box.row(8.0)) { mut v =>
+            choice(mut v,"git","Git checks",f.kind=="git",act("checks-git"))
+            choice(mut v,"node","Node tests",f.kind=="node",act("checks-node"))
+            choice(mut v,"blood","Blood tests",f.kind=="blood",act("checks-blood"))
+        }
+        if f.kind=="git" {
+            paragraph(mut v,"detail","Checks staged changes with git diff --check. No test suite runs.",13.0,MUTE)
+        } else {
+            let command=if f.kind=="node" { "node --test with Node 24 permissions" } else { "blood test --dev" }
+            paragraph(mut v,"detail","Runs $command in the copy. A Git copy is not a security sandbox. Test code may access this computer. Only use trusted projects and providers.",13.0,AMBER)
+            toggler(mut v,"trust","I trust this test suite and allow it to run locally",f.flag,act("flag"))
+        }
+    }
+    browser_setting(mut v,f.web_checks)
+}
+
+priv fn file_fields(f: Form, mut v: ui.View<Msg>) {
+    let patch=f.name.ends_with(".patch")
+    v.row("state",ui.Box.row(10.0)) { mut v =>
+        icon(mut v,"type",if patch { "code" } else { "memory" },MUTE)
+        label(mut v,"result",f.kind,14.0,if f.kind.starts_with("Passed") { GREEN } else { SUB },ui.FACE_SEMIBOLD)
+        v.space()
+        label(mut v,"length","${f.body.len()} bytes",13.0,MUTE)
+    }
+    if patch { paragraph(mut v,"description","This patch contains cumulative changes to the Git copy. Review it before applying anything to the original project.",13.5,MUTE) }
+    let st=panel(mut v,BG,8.0)
+    v.col("content",ui.Box { pad:ui.Insets.all(14.0),gap:1.0,style:st }) { mut v =>
+        let preview=agency.cut(f.body,28000)
+        let lines=preview.lines()
+        for i in 0..std.num.min<u64>(lines.len(),320) {
+            let line=lines[i]
+            let ink=if patch && line.starts_with("+") { GREEN } else if patch && line.starts_with("-") { ROSE } else if patch && line.starts_with("@@") { tone(1) } else { SUB }
+            let ts=v.style(ui.Style { color:.Some(col(ink)),font:ui.Font { line_height:19.0,..ui.Font.sized(13.0,ui.FACE_MONO) } })
+            if line.is_empty() { gap(mut v,"blank-$i",18.0) }
+            else { v.text_box("line-$i",line,.Fill,.Hug,ts) }
+        }
+        if lines.len()>320 || preview.len()!=f.body.len() { paragraph(mut v,"limit","Preview shortened. Open the file or copy its full contents.",13.0,AMBER) }
+    }
+}

@@ -1,0 +1,200 @@
+namespace agency
+
+// Project-local graph. Identity, links and origin stay structured on disk. Retrieval
+// adds a small selection of observations to a turn, never an unbounded graph dump.
+pub fn find_topic(db: Store, project: u64, id: u64) -> Option<u64> {
+    for i in 0..db.topics.len() {
+        if db.topics[i].project==project && db.topics[i].id==id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn topic_name(db: Store, id: u64) -> str {
+    for t in db.topics { if t.id==id { return t.name.clone() } }
+    "General"
+}
+
+pub fn secret_like(body: str) -> bool {
+    let s=lower(body)
+    for marker in ["-----begin private key","-----begin openssh private key","-----begin rsa private key","-----begin ec private key",
+        "authorization:","bearer ","password=","passwd=","api_key=","apikey=","api-key:","api_key:","access_token=","secret_key=",
+        "cookie:","set-cookie:","token=","github_pat_","ghp_","sk-proj-","sk-ant-","xoxb-","xoxp-","?key=","?signature="] {
+        if s.contains(marker) { return true }
+    }
+    for token in std.text.split_whitespace(s) {
+        if token.contains("://") && token.contains("@") { return true }
+        if token.len()>22 && (token.starts_with("sk-") || token.starts_with("akia")) { return true }
+    }
+    false
+}
+
+pub fn topic_create(mut db: Store, project: u64, title: str, kind: str) -> Outcome {
+    let name=compact(title,70)
+    let category=compact(kind,30)
+    if find_project(db,project).is_none() || name.is_empty() { return problem("Choose a project and name the topic.") }
+    if secret_like(name) || secret_like(category) { return problem("Remove credentials before saving a topic.") }
+    if lower(name)=="general" { return problem("General is reserved for ungrouped notes.") }
+    for t in db.topics {
+        if t.project==project && lower(t.name)==lower(name) { return problem("There is already a topic with this name.") }
+    }
+    let id=take_id(mut db)
+    db.topics.push(Topic { id,project,name:move name,kind:if category.is_empty() { "Topic" } else { category.clone() } })
+    ok(id)
+}
+
+pub fn relate(mut db: Store, project: u64, source: u64, label: str, target: u64) -> Outcome {
+    let name=compact(label,48)
+    if source==target || find_topic(db,project,source).is_none() || find_topic(db,project,target).is_none() {
+        return problem("Choose two different topics from this project.")
+    }
+    if name.is_empty() || secret_like(name) { return problem("Describe the relationship without sensitive information.") }
+    for r in db.relations {
+        if r.source==source && r.target==target && lower(r.label)==lower(name) { return problem("This connection already exists.") }
+    }
+    let id=take_id(mut db)
+    db.relations.push(Relation { id,project,source,target,label:move name })
+    ok(id)
+}
+
+pub fn unlink(mut db: Store, id: u64) -> Outcome {
+    let old=db.relations.len()
+    db.relations.retain(|r| r.id!=id)
+    if old==db.relations.len() { problem("Relationship not found.") } else { ok(id) }
+}
+
+priv fn note_issue(db: Store, project: u64, topic: u64, body: str) -> str {
+    if find_project(db,project).is_none() || body.trim().is_empty() { return "Choose a project and write a note." }
+    if topic!=0 && find_topic(db,project,topic).is_none() { return "This topic belongs to another project." }
+    if body.len()>4000 { return "A memory note can contain up to 4,000 bytes." }
+    if secret_like(body) { return "This resembles a credential. Replace it with a variable name or [REDACTED]." }
+    for note in db.notes {
+        if note.project==project && note.topic==topic && lower(note.body)==lower(body.trim()) { return "This note already exists." }
+    }
+    ""
+}
+
+pub fn observe(mut db: Store, project: u64, topic: u64, body: str, at: u64) -> Outcome {
+    let issue=note_issue(db,project,topic,body)
+    if !issue.is_empty() { return problem(issue) }
+    let id=take_id(mut db)
+    db.notes.push(Note { id,project,topic,body:body.trim(),at })
+    ok(id)
+}
+
+pub fn suggest_note(mut db: Store, task: u64, name: str, text: str, at: u64) -> bool {
+    if !db.settings.suggestions || text.trim().is_empty() || text.len()>650 || secret_like(name) { return false }
+    let .Some(t)=find_task(db,task) else { return false }
+    let mission=db.tasks[t].mission
+    let .Some(m)=find_mission(db,mission) else { return false }
+    if db.missions[m].mode=="direct" { return false }
+    let .Some(r)=find_room(db,db.missions[m].room) else { return false }
+    let project=db.rooms[r].project
+    let agent=db.tasks[t].agent
+    let topic:u64=0
+    let proposed=compact(name,70)
+    if lower(proposed)=="general" { proposed="" }
+    for item in db.topics {
+        if item.project==project && lower(item.name)==lower(proposed) { topic=item.id; proposed=""; break }
+    }
+    if !note_issue(db,project,topic,text).is_empty() { return false }
+    for n in db.notes {
+        if n.mission==mission && n.agent==agent { return false }
+    }
+    let id=take_id(mut db)
+    db.notes.push(Note { id,project,topic,agent,mission,body:text.trim(),review:"pending",proposed_topic:move proposed,at })
+    true
+}
+
+pub fn review_note(mut db: Store, id: u64, accept: bool) -> Outcome {
+    for i in 0..db.notes.len() {
+        if db.notes[i].id!=id { continue }
+        if !accept {
+            db.notes.retain(|n| n.id!=id)
+            return ok(id)
+        }
+        if db.notes[i].review!="pending" { return problem("This note was already accepted.") }
+        let project=db.notes[i].project
+        let name=db.notes[i].proposed_topic.clone()
+        if !name.is_empty() {
+            let topic:u64=0
+            for item in db.topics {
+                if item.project==project && lower(item.name)==lower(name) { topic=item.id }
+            }
+            if topic==0 {
+                let result=topic_create(mut db,project,name,"Topic")
+                if !result.error.is_empty() { return move result }
+                topic=result.id
+            }
+            db.notes[i].topic=topic
+            db.notes[i].proposed_topic=""
+        }
+        db.notes[i].review="accepted"
+        return ok(id)
+    }
+    problem("Memory note not found.")
+}
+
+pub fn related(db: Store, project: u64, source: u64, target: u64) -> bool {
+    if source==0 || target==0 { return false }
+    for r in db.relations {
+        if r.project==project && (r.source==source && r.target==target || r.source==target && r.target==source) { return true }
+    }
+    false
+}
+
+pub fn relation_text(db: Store, r: Relation) -> str {
+    "${topic_name(db,r.source)} — ${r.label} → ${topic_name(db,r.target)}"
+}
+
+priv fn keywords(query: str) -> Vec<str> {
+    let terms:Vec<str>=[]
+    let text=lower(cut(query,4000))
+    for symbol in [",",".","?","!",";",":","(",")","/","-","_","\"","'"] { text=text.replace(symbol," ") }
+    for w in std.text.split_whitespace(text) {
+        if w.len()<3 || w.len()>70 || terms.contains(w) { continue }
+        if w=="the" || w=="and" || w=="for" || w=="from" || w=="with" || w=="care" || w=="pentru" { continue }
+        terms.push(w.clone())
+        if terms.len()==24 { break }
+    }
+    move terms
+}
+
+priv fn matches_any(text: str, terms: Vec<str>) -> bool {
+    let body=lower(text)
+    for term in terms { if body.contains(term) { return true } }
+    false
+}
+
+// Rank direct topic matches, then matching observations, adjacent topics and recent
+// context. Newer notes win ties. The combined payload has a fixed UTF-8 byte cap.
+pub fn recall(db: Store, project: u64, query: str, budget: u64 = 3500) -> str {
+    if budget==0 || find_project(db,project).is_none() { return "" }
+    let words=keywords(query)
+    let direct:Set<u64>=[]
+    let nearby:Set<u64>=[]
+    for t in db.topics {
+        if t.project==project && matches_any(t.name,words) { let _=direct.insert(t.id) }
+    }
+    for n in db.notes {
+        if n.project==project && n.topic>0 && n.review=="accepted" && matches_any(n.body,words) { let _=direct.insert(n.topic) }
+    }
+    let text=""
+    for r in db.relations {
+        if r.project!=project || !(direct.contains(r.source) || direct.contains(r.target)) { continue }
+        let _=nearby.insert(r.source)
+        let _=nearby.insert(r.target)
+        if text.len()<budget/5 { text.push("\n${relation_text(db,r)}") }
+    }
+    for pass in 0..4u64 {
+        for j in 0..db.notes.len() {
+            if text.len()>=budget { return cut(text,budget) }
+            let n=db.notes[db.notes.len()-1-j]
+            if n.project!=project || n.review!="accepted" { continue }
+            let rank:u64=if matches_any(n.body,words) { 0 } else if direct.contains(n.topic) { 1 } else if nearby.contains(n.topic) { 2 } else { 3 }
+            if rank!=pass { continue }
+            let info=cut(n.body,800)
+            text.push("\n[${topic_name(db,n.topic)} · #${n.id}] $info")
+        }
+    }
+    cut(text,budget)
+}

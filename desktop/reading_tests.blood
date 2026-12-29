@@ -1,0 +1,82 @@
+namespace studio
+
+test "drag-free sidebar toggle and Ctrl B preserve the active room, draft and setting" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,800.0)
+    s.draft="A draft to keep"
+    frame(mut scene,s)
+    let toggle=chrome().child("main").child("top").child("sidebar")
+    let rail=chrome().child("rail")
+    let .Some(before)=scene.rect_of(work_area()) else { assert false; return }
+    assert scene.rect_of(rail).is_some() && click_node(mut scene,mut s,toggle)
+    assert s.db.settings.sidebar_hidden && s.rt.dirty && scene.rect_of(rail).is_none()
+    let .Some(after)=scene.rect_of(work_area()) else { assert false; return }
+    assert after.w>before.w+215.0 && scene.rect_of(toggle).is_some()
+    let restored=std.json.decode<agency.Settings>(std.json.encode(s.db.settings))?
+    assert restored.sidebar_hidden
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'b'},mods:ui.Mods {cmd:true}})
+    assert !s.db.settings.sidebar_hidden && scene.rect_of(rail).is_some()
+    assert s.draft=="A draft to keep" && s.room==101
+}
+
+test "read focused sections without dropping a case or guessing verification" {
+    let raw="Specificație UX pentru testare.\n\nObservații și limite\nAm primit o descriere a produsului. Nu am executat teste, nu am inspectat fișiere.\n\n1. Editor la 1366×768\n• Bara de instrumente se află sus.\n• Butoanele au contrast suficient.\n\nGRAFURI INVALIDE\n"
+    for i in 1..=13u64 { raw.push("R$i [critic] Testează manual și compară rezultatul cu cerința $i.\n") }
+    assert reading_title("### Test #132\nText")=="Test #132"
+    assert reading_title("#132 remains visible")=="#132 remains visible"
+    assert case_label("R01 [critic] First\nR02 [major] Last")=="R01 – R02"
+    assert reading_title(raw)=="Specificație UX pentru testare."
+    assert reading_note(raw,reading_title(raw))=="Nu am executat teste, nu am inspectat fișiere."
+    assert reading_note("Hello. No further checks.","Hello.").is_empty()
+    assert list_offset("• Note")==4 && list_offset("4) Pas")==3 && list_offset("3.2 release")==0
+    assert case_end("R05 [critic] Exemplu")==12 && case_end("Q in [critical] issue")==0
+    let parts=reading_sections(raw)
+    assert parts.len()>=5 && parts[0].title=="Overview" && parts[1].title=="Editor la 1366×768"
+    let rebuilt=""
+    for part in parts {
+        let section=raw[part.start..part.end].clone()
+        assert section.split("[critic]").len()<=6
+        rebuilt.push(section)
+    }
+    assert rebuilt==raw && raw.ends_with("13.\n")
+    let s=initial(agency.agency_store(),"qa",100)
+    agency.post(mut s.db,101,0,104,102,"handoff",raw,10)
+    let scene=ui.Scene.open<Msg>(2048,1000.0,710.0)
+    frame(mut scene,s)
+    let dialog=ui.key("root").child("dialog").child("modal-reader")
+    let nav=dialog.child("reader-nav")
+    let post=work_area().child("chat").child("history-101").child("post-${s.db.posts[0].id}").child("entry")
+    assert click_node(mut scene,mut s,post.child("read-text"))
+    assert s.form.section==0 && click_node(mut scene,mut s,nav.child("next"))
+    assert s.form.section==1 && click_node(mut scene,mut s,nav.child("original"))
+    assert s.form.original && s.form.body==raw
+    assert click_node(mut scene,mut s,nav.child("index")) && s.form.contents && !s.form.original
+    tap(mut s,"reader-section",parts.len()-1)
+    assert !s.form.contents && s.form.section==parts.len()-1 && s.form.body==raw
+    assert !s.rt.dirty
+}
+
+test "agent editor chooses a model and effort without modifying another agent" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.codex_models=[agency.ModelChoice {id:"sample-code",efforts:["medium","high"]}]
+    open_form(mut s,"agent",102)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let modal=ui.key("root").child("dialog").child("modal-agent")
+    let content=modal.child("body")
+    let row=content.child("inference")
+    assert click_node(mut scene,mut s,row.child("model").child("select"))
+    assert click_node(mut scene,mut s,content.child("models").child("model-0"))
+    assert s.form.model=="sample-code" && agent_efforts(s).len()==2
+    assert click_node(mut scene,mut s,row.child("effort").child("select"))
+    assert click_node(mut scene,mut s,content.child("levels").child("effort-1"))
+    assert s.form.effort=="high"
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.db.agents[0].model=="sample-code" && s.db.agents[0].effort=="high"
+    assert s.db.agents[1].model.is_empty()
+    open_form(mut s,"agent",102)
+    tap(mut s,"provider",2)
+    assert s.form.model.is_empty() && s.form.effort.is_empty()
+    change(mut s,"agent-model","haiku")
+    assert agent_efforts(s).is_empty()
+}

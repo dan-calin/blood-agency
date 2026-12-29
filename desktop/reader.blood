@@ -1,0 +1,54 @@
+namespace studio
+
+// Expand long handoffs in their own scroll area without hiding the following reply.
+priv fn excerpt(body: str) -> str {
+    let n=std.num.min<u64>(1050,body.len())
+    let lines:u64=0
+    for i in 0..n {
+        if body.byte(i)=='\n' {
+            lines+=1
+            if lines==9 { n=i; break }
+        }
+    }
+    if n==body.len() { return body.clone() }
+    "${agency.cut(body,n).trim_end()}…"
+}
+
+priv fn readable(mut v: ui.View<Msg>, key: str, body: str, size:f32, ink:u32, move more: Msg) {
+    let preview=excerpt(body)
+    paragraph(mut v,key,preview,size,ink)
+    if preview!=body { button(mut v,"read-$key","Read full message",move more) }
+}
+
+priv fn read_message(mut s: State, key: str, id:u64,section:u64=0) {
+    let f=Form {page:"reader",id}
+    if key=="read-post" {
+        for p in s.db.posts {
+            if p.id==id {
+                f.name=agency.name_of(s.db,p.agent)
+                f.kind=post_label(s.db,p,post_decision(s.db,p))
+                f.body=p.body.clone()
+                break
+            }
+        }
+    } else if key=="read-prompt" || key=="read-task" {
+        let .Some(i)=agency.find_task(s.db,id) else { return }
+        let t=s.db.tasks[i]
+        f.name=agency.name_of(s.db,t.agent)
+        f.kind=if key=="read-prompt" { "Assignment" } else { "Result" }
+        f.body=if key=="read-prompt" { t.prompt.clone() } else { t.result.clone() }
+    } else {
+        let .Some(i)=agency.find_mission(s.db,id) else { return }
+        let run=s.db.missions[i]
+        f.name="Run #$id"
+        f.kind=if key=="read-goal" { "Brief" } else { "Outcome" }
+        f.body=if key=="read-goal" { run.goal.clone() } else { run.result.clone() }
+    }
+    if f.body.is_empty() { return }
+    if f.kind.is_empty() { f.kind="Message" }
+    if f.kind!="Message" && f.kind!="Brief" && f.kind!="Assignment" {
+        f.sections=reading_sections(f.body)
+        if section<f.sections.len() { f.section=section }
+    }
+    s.form=move f
+}

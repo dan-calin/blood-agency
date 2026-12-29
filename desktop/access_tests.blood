@@ -1,0 +1,182 @@
+namespace studio
+
+// Inspect exactly what Blood gives a platform adapter. A live screen reader
+// can still have different behavior from these semantic and focus checks.
+priv struct SpeechCheck { target:ui.Id, spoken:str="" }
+
+impl ui.engine.Backend for SpeechCheck {
+    fn present(mut sh:SpeechCheck,decl:ui.engine.Decl,shown:ui.engine.Shown,out:ui.engine.Projected,kind:ui.engine.FrameKind) {}
+    fn fullscreen(mut sh:SpeechCheck) {}
+    fn projects_paint() -> bool {false}
+    fn access(mut sh:SpeechCheck,a:ui.engine.Access) {sh.spoken=a.speak(sh.target)}
+}
+
+priv fn announcement(s:State,target:ui.Id,width:f32,height:f32) -> str {
+    let scene=ui.Scene.open<Msg>(2048,width,height)
+    let probe=SpeechCheck {target}
+    let _=scene.step_with(s,mut probe,ui.OutlineText {},render)
+    probe.spoken.clone()
+}
+
+test "welcome exposes the choices in order without a live composer or credential prompt" {
+    for width in [840.0f32,1320.0] {
+        let s=initial(agency.agency_store(),"testing",100)
+        s.db.settings.welcome_pending=true
+        let scene=ui.Scene.open<Msg>(2048,width,580.0)
+        frame(mut scene,s)
+        let chat=work_area().child("chat")
+        let welcome=chat.child("welcome")
+        let tour=welcome.child("actions").child("tour")
+        let local=welcome.child("actions").child("local")
+        assert scene.rect_of(chat.child("dock")).is_none()
+        assert announcement(s,tour,width,580.0).contains("Take a tour, button")
+        assert announcement(s,local,width,580.0).contains("Use a local model, button")
+        input_event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused()==tour
+        input_event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused()==local
+        input_event(mut scene,mut s,.Key {key:.Tab,mods:ui.Mods {shift:true}})
+        assert scene.focused()==tour
+        input_event(mut scene,mut s,.Key {key:.Enter})
+        assert s.tour.step==1 && s.req.is_empty() && s.rt.test_provider==0 && s.db.missions.is_empty()
+    }
+}
+
+test "Tab and Shift Tab only visit the tour and Enter activates the focused action" {
+    let s=initial(agency.agency_store(),"test",1000)
+    s.db.settings.welcome_pending=true
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    let row=tour_card().child("actions")
+    input_event(mut scene,mut s,.Key {key:.Tab})
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    settle_tour(mut scene,mut s)
+    assert announcement(s,row.child("next"),840.0,580.0).contains("Next, button")
+    input_event(mut scene,mut s,.Key {key:.Right})
+    settle_tour(mut scene,mut s)
+    assert s.tour.step==2
+    assert scene.focused()==row.child("next")
+    input_event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused()==row.child("exit")
+    input_event(mut scene,mut s,.Key {key:.Tab,mods:ui.Mods {shift:true}})
+    assert scene.focused()==row.child("next")
+    input_event(mut scene,mut s,.Key {key:.Tab,mods:ui.Mods {shift:true}})
+    assert scene.focused()==row.child("back")
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.tour.step==1
+    settle_tour(mut scene,mut s)
+    input_event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused()==row.child("exit")
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.tour.step==0 && s.page=="chat" && !s.db.settings.welcome_pending
+}
+
+test "the chat step explains where to switch modes when replayed from a direct room" {
+    let s=initial(agency.agency_store(),"test",1000)
+    let room=agency.room_create(mut s.db,100,104,"Private conversation")
+    assert room.error.is_empty()
+    open_room(mut s,room.id)
+    start_tour(mut s,3)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    settle_tour(mut scene,mut s)
+    assert announcement(s,tour_card().child("heading"),840.0,580.0).contains("Talk to one agent")
+    assert announcement(s,tour_card().child("detail"),840.0,580.0).contains("open a project channel")
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.room==room.id && is_direct(s) && s.mode=="direct" && s.db.missions.is_empty()
+}
+
+test "keyboard navigation names the actions behind chat icons" {
+    let chat=work_area().child("chat")
+    let s=initial(agency.agency_store(),"test",1000)
+    let tools=chat.child("dock").child("composer").child("toolbar")
+    let send=tools.child("send").child("action")
+    let attach=tools.child("attach").child("action")
+    assert announcement(s,send,1320.0,850.0).contains("Send message, button")
+    assert announcement(s,attach,840.0,580.0).contains("Attach files or images, button")
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,attach)
+    assert s.form.page=="attachments"
+}
+
+test "escape opens the real workspace and a configured user skips initial setup" {
+    let s=initial(agency.agency_store(),"testing",100)
+    s.db.settings.welcome_pending=true
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert !show_start(s) && !s.db.settings.welcome_pending && s.rt.dirty
+    assert scene.rect_of(work_area().child("chat").child("dock")).is_some()
+    let db=agency.agency_store()
+    db.settings.welcome_pending=true
+    db.agents[0].provider=3
+    let existing=initial(move db,"testing",100)
+    assert !show_start(existing) && existing.db.agents[0].provider==3
+}
+
+test "a long field exposes its name, role and raw text and keeps edits on an over-limit save" {
+    let s=initial(agency.agency_store(),"testing",100)
+    open_form(mut s,"agent",106)
+    s.form.body="Read the brief.\nReturn usable assets."
+    let target=ui.key("root").child("dialog").child("modal-agent").child("body").child("field-body").child("input").child("body")
+    let spoken=announcement(s,target,1320.0,850.0)
+    assert spoken.contains("Instructions") && spoken.contains("text field") && spoken.contains("Read the brief.\nReturn usable assets.")
+    let original=s.db.agents[2].instructions.clone()
+    for _ in 0..4001 {s.form.body.push("ă")}
+    commit_form(mut s)
+    assert s.error.contains("8000") && s.form.page=="agent" && s.form.body.len()>8000 && s.db.agents[2].instructions==original
+}
+
+test "the recipient and attachment pagers stay independent for long lists" {
+    let s=initial(agency.agency_store(),"testing",100)
+    for i in 0..38u64 {
+        s.picks.push(agency.picked("item-$i.txt",std.bytes.of_str("my text"),false))
+        let agent=s.db.agents[1].clone()
+        agent.id=300+i
+        agent.name="Member $i"
+        s.db.agents.push(move agent)
+    }
+    open_form(mut s,"sharing",0)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    tap(mut s,"file-page",3)
+    tap(mut s,"recipient-page",4)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert s.form.recipient_page==4 && s.form.section==3 && s.picks.len()==38
+    assert s.db.missions.is_empty()
+}
+
+test "sharing preserves the draft and consent stays visible in a narrow project dialog" {
+    let s=initial(agency.agency_store(),"testing",100)
+    s.draft="Do not send"
+    s.picks.push(agency.picked("one.txt",std.bytes.of_str("My own text"),false))
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,work_area().child("chat").child("dock").child("sharing"))
+    assert s.form.page=="sharing"
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.form.page.is_empty() && s.draft=="Do not send" && s.picks.len()==1
+    assert s.rt.test_provider==0 && s.db.missions.is_empty()
+    open_form(mut s,"project",100)
+    tap(mut s,"review-setup",0)
+    scene.invalidate()
+    frame(mut scene,s)
+    let panel=ui.key("root").child("dialog").child("modal-project")
+    let .Some(target)=scene.rect_of(panel.child("review-target")) else {assert false;return}
+    let .Some(button)=scene.rect_of(panel.child("actions").child("allow")) else {assert false;return}
+    assert target.h>0.0 && target.y>0.0 && target.y+target.h<=button.y && button.y+button.h<=580.0
+    assert s.form.candidate==106 && agency.visual_reviewer(s.db,100)==0
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.form.menu.is_empty() && agency.visual_reviewer(s.db,100)==0
+    tap(mut s,"review-setup",0)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,panel.child("actions").child("allow"))
+    assert agency.visual_reviewer(s.db,100)==106 && s.db.missions.is_empty()
+    open_form(mut s,"project",100)
+    tap(mut s,"review-off",0)
+    tap(mut s,"save",0)
+    assert agency.visual_reviewer(s.db,100)==0
+}

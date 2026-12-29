@@ -1,0 +1,17 @@
+Package {
+    name: "studio"
+    version: "0.9.0"
+    entry: "studio.main"
+    windows: Windows { product: "Blood Agency", description: "Blood Agency desktop", icon: "agency.ico" }
+    ffi: Ffi {
+        symbols: ["agency_transfer_*"]
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+    deps: [
+        Dep { name: "agency" }
+        Dep { name: "image" }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.desktop", allow_ffi: true }
+    ]
+}

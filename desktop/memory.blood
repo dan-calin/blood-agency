@@ -1,0 +1,178 @@
+namespace studio
+
+priv fn pending_notes(s: State) -> u64 {
+    let n:u64=0
+    for item in s.db.notes { if item.project==s.project && item.review=="pending" { n+=1 } }
+    n
+}
+
+priv fn topic_count(s: State) -> u64 {
+    let n:u64=0
+    for item in s.db.topics { if item.project==s.project { n+=1 } }
+    n
+}
+
+priv fn select_topic(s: State, mut v: ui.View<Msg>, key: str, title: str, id: u64, allow_general: bool) {
+    let selected = if id==0 && !allow_general { "Select a topic" } else { agency.topic_name(s.db,id) }
+    v.col(key,ui.Box { gap:7.0 }) { mut v =>
+        label(mut v,"label",title,13.0,SUB,ui.FACE_MEDIUM)
+        subgroup(mut v,"picker",selected,s.form.menu==key,act("menu-$key"))
+        if s.form.menu==key {
+            if allow_general { choice(mut v,"none","General",id==0,act(key,0)) }
+            for topic in s.db.topics {
+                if topic.project!=s.project { continue }
+                if key=="provider" && s.form.parent==topic.id { continue }
+                choice(mut v,"t-${topic.id}",agency.compact(topic.name,48),topic.id==id,act(key,topic.id))
+            }
+        }
+    }
+}
+
+priv fn memory_fields(s: State, mut v: ui.View<Msg>) {
+    let f=s.form
+    match f.page {
+        "topic" => {
+            field(mut v,"name","Topic name","e.g. Checkout",f.name)
+            field(mut v,"role","Type  ·  optional","e.g. Feature, customer, service",f.role)
+        }
+        "link" => {
+            select_topic(s,mut v,"parent","From",f.parent,false)
+            field(mut v,"name","Relationship","e.g. depends on",f.name)
+            select_topic(s,mut v,"provider","To",f.provider,false)
+        }
+        "note" => {
+            select_topic(s,mut v,"parent","Topic",f.parent,true)
+            writing_field(s,mut v,"Observation","One fact or decision the team should remember",4)
+            paragraph(mut v,"help","Keep credentials out of memory. Approved observations can be sent to the project’s AI providers.",13.0,MUTE)
+        }
+        "forget" => paragraph(mut v,"message","This removes the note from future recall. Existing messages and the previous checkpoint keep their original content.",14.0,SUB)
+        "unlink" => paragraph(mut v,"message","Both topics and their observations will remain available. The team will no longer follow this connection during recall.",14.0,SUB)
+        _ => ()
+    }
+}
+
+priv fn topic_button(mut v: ui.View<Msg>, id: u64, title: str, kind: str, on: bool) {
+    let st=hover(mut v,if on { PINK_BG } else { 0 },8.0)
+    v.row("t-$id",ui.Box { style:st,h:.Fixed(54.0),align:.Center,gap:10.0,pad:ui.Insets.xy(10.0,0.0) }) { mut v =>
+        let mark=panel(mut v,if on { ROSE } else { tone(id%8) },4.5)
+        v.rect("dot",ui.Box { w:.Fixed(9.0),h:.Fixed(9.0),style:mark })
+        v.col("text",ui.Box { gap:3.0 }) { mut v =>
+            label(mut v,"name",agency.compact(title,15),13.5,if on { TEXT } else { SUB },ui.FACE_MEDIUM)
+            label(mut v,"type",agency.compact(kind,16),12.0,if on { ROSE } else { DIM })
+        }
+    }
+    v.on_click(act("topic",id))
+}
+
+priv fn edge_row(s: State, mut v: ui.View<Msg>, edge: agency.Relation) {
+    let forward=edge.source==s.topic
+    let target=if forward { edge.target } else { edge.source }
+    v.row("link-${edge.id}",ui.Box { align:.Center,gap:6.0 }) { mut v =>
+        let st=hover(mut v,RAIL,8.0,LINE)
+        v.row("connection",ui.Box { align:.Center,gap:8.0,pad:ui.Insets.xy(11.0,11.0),style:st }) { mut v =>
+            v.canvas("edge",ui.Size { w:49.0,h:19.0 }) { mut c,_time =>
+                let st=pen(DIM,1.35)
+                let src=if forward { ROSE } else { tone(target%8) }
+                let dst=if forward { tone(target%8) } else { ROSE }
+                ring(mut c,5.0,9.0,3.3,pen(src,2.0))
+                line(mut c,10.0,9.0,37.0,9.0,st)
+                line(mut c,32.0,5.0,37.0,9.0,st)
+                line(mut c,32.0,13.0,37.0,9.0,st)
+                ring(mut c,43.0,9.0,3.3,pen(dst,2.0))
+            }
+            paragraph(mut v,"label",agency.relation_text(s.db,edge),13.5,SUB)
+            icon(mut v,"go","right",MUTE)
+        }
+        v.on_click(act("topic",target))
+        icon_btn(mut v,"remove","close",act("form-unlink",edge.id),DIM,"Remove this memory link")
+    }
+}
+
+priv fn note_row(s: State, mut v: ui.View<Msg>, item: agency.Note) {
+    let pending=item.review=="pending"
+    let name=if !item.proposed_topic.is_empty() { item.proposed_topic.clone() } else { agency.topic_name(s.db,item.topic) }
+    v.col("note-${item.id}",ui.Box { gap:9.0 }) { mut v =>
+        rule(mut v)
+        v.row("source",ui.Box.row(8.0)) { mut v =>
+            if item.agent!=0 { avatar(mut v,"avatar",avatar_for(s.db,item.agent),22.0) }
+            label(mut v,"author",agency.compact(agency.name_of(s.db,item.agent),12),13.0,SUB,ui.FACE_MEDIUM)
+            badge(mut v,"topic",agency.compact(name,16),if pending { AMBER } else { MUTE })
+            v.space()
+            label(mut v,"time",relative_time(s.now,item.at),12.0,DIM)
+            if !pending { icon_btn(mut v,"forget","close",act("form-forget",item.id),DIM,"Forget this observation") }
+        }
+        paragraph(mut v,"text",item.body,14.5,TEXT)
+        if pending || item.mission>0 {
+            v.row("actions",ui.Box.row(8.0)) { mut v =>
+                if pending {
+                    button(mut v,"accept","Accept",act("approve-note",item.id),true)
+                    button(mut v,"dismiss","Dismiss",act("decline-note",item.id))
+                }
+                v.space()
+                if item.mission>0 { button(mut v,"run","Source run",act("run",item.mission)) }
+            }
+        }
+    }
+}
+
+priv fn memories(s: State, mut v: ui.View<Msg>, topics: u64) {
+    let count:u64=0
+    let q=agency.lower(s.filter.trim())
+    if s.proposals {
+        label(mut v,"title","Review suggestions",17.0,TEXT,ui.FACE_SEMIBOLD)
+        paragraph(mut v,"help","Accept a suggestion to include it in future project context.",13.0,MUTE)
+    } else {
+        if s.topic!=0 {
+            paragraph(mut v,"topic",agency.topic_name(s.db,s.topic),18.0,TEXT)
+            for r in s.db.relations {
+                if r.project==s.project && (r.source==s.topic || r.target==s.topic) { edge_row(s,mut v,r) }
+            }
+        }
+        input(mut v,"filter","Find observations…",s.filter)
+        if topics>1 && s.topic!=0 { button(mut v,"link","Link topics",act("form-link")) }
+    }
+    for j in 0..s.db.notes.len() {
+        let note=s.db.notes[s.db.notes.len()-1-j]
+        if note.project!=s.project || (note.review=="pending")!=s.proposals { continue }
+        if s.topic!=0 && note.topic!=s.topic { continue }
+        if !q.is_empty() && !agency.lower("${note.body} ${agency.topic_name(s.db,note.topic)}").contains(q) { continue }
+        count+=1
+        if count>s.limit { button(mut v,"more","Older observations",act("expand"));break }
+        note_row(s,mut v,note)
+    }
+    if count==0 {
+        if s.proposals { empty(mut v,"check","Review complete","No more suggestions for this project.") }
+        else if !q.is_empty() { empty(mut v,"search","No matching observations","Try another word.") }
+        else { empty(mut v,"memory","Nothing saved yet","Add a decision, constraint or finding to help the next run.") }
+    }
+}
+
+priv fn memory_page(s: State, mut v: ui.View<Msg>) {
+    let p=s.db.projects[current_project(s)]
+    let n=pending_notes(s)
+    let count=topic_count(s)
+    let summary=if s.db.settings.recall { "Agents recall approved observations and related topics in this project." } else { "Recall is off in Settings. You can still browse your notes here." }
+    heading(mut v,"Project memory",summary,"Add observation","form-note")
+    let st=panel(mut v,RAIL,10.0,LINE)
+    v.row("brief",ui.Box { style:st,gap:15.0,pad:ui.Insets.all(15.0),align:.Center }) { mut v =>
+        v.col("content",ui.Box { gap:5.0 }) { mut v =>
+            label(mut v,"title","Project brief",14.0,TEXT,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"text",if p.brief.is_empty() { "Add goals and constraints for your team." } else { agency.compact(p.brief,220) },13.5,MUTE)
+        }
+        button(mut v,"edit","Edit brief",act("form-project",p.id))
+    }
+    v.row("graph",ui.Box { gap:20.0 }) { mut v =>
+        v.col("topics",ui.Box { w:.Fixed(179.0),gap:4.0 }) { mut v =>
+            section(mut v,"head","TOPICS",act("form-topic"))
+            topic_button(mut v,0,"All notes","This project",s.topic==0 && !s.proposals)
+            nav(mut v,"proposals","inbox","Review ($n)",s.proposals,act("pending"))
+            for topic in s.db.topics {
+                if topic.project==s.project { topic_button(mut v,topic.id,topic.name,topic.kind,s.topic==topic.id) }
+            }
+            gap(mut v,"space",6.0)
+            button(mut v,"create","New topic",act("form-topic"),false,true)
+            if count>=2 && s.topic==0 { button(mut v,"link","Link topics",act("form-link"),false,true) }
+        }
+        v.col("notes",ui.Box { gap:14.0 }) { mut v => memories(s,mut v,count) }
+    }
+}

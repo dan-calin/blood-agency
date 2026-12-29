@@ -1,0 +1,52 @@
+namespace agency
+
+test "inspect archives by exact safe member, search across Unicode, never extract" {
+    let zipfile=zip.Archive.new()
+    zipfile.put("src/main.blood",std.bytes.of_str("Bună ziua. Ședință la 12."),.Deflated)?
+    zipfile.put(".env",std.bytes.of_str("test fixture only"),.Stored)?
+    zipfile.put("../private",std.bytes.of_str("out of scope"),.Stored)?
+    zipfile.put("bin/model.bin",[0,65,66,67,255],.Deflated)?
+    let raw=zipfile.to_bytes()
+    let dir=inspect_zip(raw,FileQuery {})
+    assert dir.contains("src/main.blood") && dir.contains("bin/model.bin") && !dir.contains(".env") && !dir.contains("../private")
+    assert !inspect_zip(raw,FileQuery {search:"BIN/"}).contains("src/main.blood")
+    assert inspect_zip(raw,FileQuery {entry:"src/main.blood",search:"Ședință"}).contains("Ședință la 12")
+    assert inspect_zip(raw,FileQuery {entry:"src/main.blood",search:"missing"}).contains("No exact")
+    assert inspect_zip(raw,FileQuery {entry:"bin/model.bin",offset:1}).contains("414243ff  ABC.")
+    assert inspect_zip(raw,FileQuery {entry:".env"}).contains("Unsupported")
+    assert inspect_zip([0,1],FileQuery {}).contains("Cannot read")
+    for entry in ["../demo","C:/demo","/demo","q\\demo",".git/config","home/.env.local","a.pem","aa//bb","x\u{0}y"] {
+        assert !valid_query(FileQuery {attachment:1,entry:entry.clone()})
+    }
+}
+
+test "a requested attachment belongs to this run and continuations count as calls" {
+    let db=agency_store()
+    let item=picked("data.bin",[0,65,66,67,255])
+    let run=send_message(mut db,101,102,"direct","Read",1,[item.file.clone()]).id
+    let id=claim(mut db,2)
+    assert run!=0 && id!=0
+    let answer=parse_reply(r#"{"action":"read_attachment","attachment":1,"offset":1,"text":"record"}"#)
+    assert answer.read.attachment==1 && answer.read.offset==1
+    receive(mut db,id,1,answer,3)
+    assert db.tasks[0].status=="queued" && db.tasks[0].reads.len()==1 && db.tasks[0].context.contains("record")
+    assert claim(mut db,4)==id && db.missions[0].used==2
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert copy.tasks[0].reads[0].offset==1 && valid_store(copy)
+    receive(mut db,id,2,answer,5)
+    assert pending(db)==1 && db.tasks[0].reads.len()==1
+    let other=room_create(mut db,100,102,"Other").id
+    let _=send_message(mut db,other,102,"direct","Unrelated",6)
+    let next=claim(mut db,7)
+    assert next!=0
+    receive(mut db,next,1,answer,8)
+    assert pending(db)==2 && db.tasks[1].reads.is_empty()
+}
+
+test "text windows preserve UTF-8 and a ZIP request cannot replace a repository inspection" {
+    let text="Ăăş猫"
+    assert text_window(text,FileQuery {offset:1},2).ends_with("Ă")
+    let repo=parse_reply(r#"{"action":"inspect","paths":["src/index.ts"]}"#)
+    assert repo_task(repo.action) && repo.paths.len()==1 && repo.read.attachment==0
+    assert !repo_task("read_attachment")
+}

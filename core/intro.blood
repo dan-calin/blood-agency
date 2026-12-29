@@ -1,0 +1,49 @@
+namespace agency
+
+// The same 26 × 30 mark as the desktop rail. Sample in logo space so a
+// terminal cell and a desktop point keep the same notch and proportions.
+pub fn blood_ink(x:f32,y:f32) -> bool {
+    let dx=(x-13.0).abs()
+    if y<17.5 {
+        if dx*16.7>(y-0.8)*10.8 { return false }
+    } else {
+        let u=dx/10.8
+        let v=(y-17.5)/11.0
+        if u*u+v*v>1.0 { return false }
+    }
+    let inside=(16.9-x)*15.1 <= (y-9.2)*12.4
+        && (16.9-x)*17.6 >= (y-9.2)*6.7
+        && (y-24.3)*5.7 <= (x-4.5)*2.5
+    !inside
+}
+
+pub fn intro_ease(a:f32,b:f32,t:f32) -> f32 {
+    if t<=a { return 0.0 }
+    if t>=b { return 1.0 }
+    let u=(t-a)/(b-a)
+    u*u*(3.0-2.0*u)
+}
+
+@derive(Copy)
+pub struct IntroPose {
+    pub lift:f32
+    pub shine:f32
+    pub ink:f32
+    pub veil:f32
+}
+
+pub fn intro_pose(t:f32) -> IntroPose {
+    let rise=intro_ease(0.035,0.39,t)
+    let sink=intro_ease(0.56,0.91,t)
+    IntroPose {
+        lift:rise*(1.0-sink)
+        shine:intro_ease(0.25,0.68,t)
+        ink:intro_ease(0.0,0.093,t)*(1.0-intro_ease(0.75,0.874,t))
+        veil:1.0-intro_ease(0.85,1.0,t)
+    }
+}
+
+// An off switch for remote desktops, batch tools and capture jobs.
+pub fn play_intro(settings:Settings) -> bool needs {std.sys.Env} {
+    settings.startup_motion && (std.sys.Env.var("BLOOD_AGENCY_NO_INTRO") ?? "")!="1"
+}

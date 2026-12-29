@@ -1,0 +1,55 @@
+namespace agency
+
+test "bounded retrieval follows a project link and isolates the same topic across projects" {
+    let db=agency_store()
+    let p=new_project(mut db,10,"Other","","lead")
+    let a=topic_create(mut db,100,"Checkout","Feature").id
+    let b=topic_create(mut db,100,"Identity","Service").id
+    let c=topic_create(mut db,p,"Checkout","Feature").id
+    assert relate(mut db,100,a,"uses",b).id>0
+    assert relate(mut db,100,a,"uses",c).id==0
+    assert observe(mut db,100,a,"Guest flow first.",10).id>0
+    assert observe(mut db,100,b,"Email sign in.",11).id>0
+    assert observe(mut db,p,c,"Other project.",12).id>0
+    assert observe(mut db,100,c,"Wrong project.",13).id==0
+    for i in 0..20u64 { let _=remember(mut db,100,"Long unrelated note about a new cohort $i",14+i) }
+    let notes=recall(db,100,"Revise checkout?",170)
+    assert notes.len()<=170
+    assert notes.contains("Guest flow")
+    assert notes.contains("uses") && notes.contains("Email sign in.")
+    assert !notes.contains("Other project")
+    assert valid_store(db)
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert recall(copy,100,"Revise checkout?",170)==notes
+}
+
+test "agent suggestions cannot silently become instructions or cross a private chat" {
+    let db=agency_store()
+    let task=begin_fixture(mut db)
+    let r=parse_reply(r#"{"action":"done","text":"Here","memory":{"topic":"Audience","fact":"Target founders."}}"#)
+    receive(mut db,task,1,r,1020)
+    assert db.notes.len()==1 && db.notes[0].review=="pending"
+    assert recall(db,100,"Audience").is_empty()
+    let id=db.notes[0].id
+    assert review_note(mut db,id,true).error.is_empty()
+    assert recall(db,100,"Audience").contains("Target founders.")
+    assert db.topics.len()==1 && db.topics[0].name=="Audience"
+    let _=start(mut db,101,102,"direct","Private",1030)
+    let other=claim(mut db,1040)
+    assert !prompt_for(db,db.tasks[1]).contains("Target founders")
+    receive(mut db,other,1,Reply { text:"Reply",topic:"Secret",fact:"Private chat" },1050)
+    assert db.notes.len()==1
+    assert review_note(mut db,id,false).id==id
+    assert db.notes.is_empty()
+}
+
+test "memory rejects likely credentials, duplicate facts and invalid relations" {
+    let db=agency_store()
+    assert remember(mut db,100,"Authorization: Bearer EXAMPLE",1).id==0
+    assert remember(mut db,100,"https://name@example.org/file",1).id==0
+    assert remember(mut db,100,"Use PROJECT_API_KEY",1).id!=0
+    assert remember(mut db,100,"use project_api_key",1).id==0
+    let a=topic_create(mut db,100,"Tech","Area").id
+    assert relate(mut db,100,a,"uses",a).id==0
+    assert unlink(mut db,999).id==0
+}

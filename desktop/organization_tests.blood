@@ -1,0 +1,109 @@
+namespace studio
+
+test "a project preset previews the roster and supplies editable prompts" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    open_form(mut s,"project",0)
+    s.form.name="Night racer"
+    frame(mut scene,s)
+    let modal=ui.key("root").child("dialog").child("modal-project")
+    let body=modal.child("body")
+    assert s.form.kind=="mixed"
+    assert click_node(mut scene,mut s,body.child("presets").child("pair-1").child("game"))
+    assert s.form.kind=="game" && s.db.projects.len()==1
+    assert scene.rect_of(body.child("preview").child("summary").child("roles")).is_some()
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.project!=100 && s.db.projects[1].preset=="game"
+    assert s.recipient==s.db.projects[1].lead && s.db.agents[5].role=="Game director"
+    let starter=work_area().child("chat").child("welcome").child("starts").child("start-1")
+    assert click_node(mut scene,mut s,starter)
+    assert s.draft.contains("playable") && s.db.missions.is_empty()
+}
+
+test "sidebar close affects one chat and reopening restores its private draft" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let one=agency.room_create(mut s.db,100,104,"A").id
+    let two=agency.room_create(mut s.db,100,104,"B").id
+    s.draft="Team draft"
+    open_room(mut s,two)
+    s.draft="Only for B"
+    let scene=ui.Scene.open<Msg>(2048,1320.0,920.0)
+    frame(mut scene,s)
+    let tree=chrome().child("rail").child("tree")
+    assert click_node(mut scene,mut s,tree.child("dm-$one").child("close"))
+    assert s.room==two && s.draft=="Only for B" && s.db.rooms[1].archived
+    assert click_node(mut scene,mut s,tree.child("dm-$two").child("close"))
+    assert s.room==101 && s.draft=="Team draft" && s.mode=="team" && s.rt.dirty
+    assert click_node(mut scene,mut s,tree.child("closed"))
+    let modal=ui.key("root").child("dialog").child("modal-closed-chats")
+    assert click_node(mut scene,mut s,modal.child("body").child("closed-$two").child("reopen"))
+    assert s.room==two && s.draft=="Only for B" && s.mode=="direct" && s.recipient==104
+    assert s.db.rooms[1].archived && !s.db.rooms[2].archived && s.form.page.is_empty()
+    s.read_only=true
+    tap(mut s,"close-chat",two)
+    open_room(mut s,one)
+    assert s.room==two && !s.db.rooms[2].archived && s.db.rooms[1].archived
+}
+
+test "the department trash control requires confirmation and allows a member destination" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.page="team"
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let content=work_area().child("page-team-100-0").child("content")
+    let del=content.child("dept-103").child("head").child("delete")
+    assert scene.rect_of(content.child("dept-0").child("head").child("delete")).is_none()
+    assert click_node(mut scene,mut s,del)
+    let modal=ui.key("root").child("dialog").child("modal-delete-department")
+    assert s.form.summary=="Theo" && s.form.parent==0
+    assert click_node(mut scene,mut s,modal.child("actions").child("cancel"))
+    assert s.db.departments.len()==4 && s.db.agents[1].dept==103
+    assert click_node(mut scene,mut s,del)
+    let menu=modal.child("body").child("destination")
+    assert click_node(mut scene,mut s,menu.child("current"))
+    assert click_node(mut scene,mut s,menu.child("dest-105"))
+    assert s.form.parent==105
+    assert click_node(mut scene,mut s,modal.child("actions").child("save"))
+    assert s.db.departments.len()==3 && s.db.agents[1].dept==105 && s.db.agents.len()==5
+    assert s.page=="team" && s.form.page.is_empty() && s.rt.dirty
+}
+
+test "welcome motion has a continuous six-second seam and freezes outside the empty active view" {
+    let s=initial(agency.agency_store(),"qa",100)
+    assert !pulse_live(s)
+    s.pulse_window=true
+    assert pulse_live(s)
+    assert advance_pulse(mut s,0,100)==100 && s.pulse_ns==0
+    let _=advance_pulse(mut s,100,150)
+    assert s.pulse_ns==50
+    open_form(mut s,"project",0)
+    assert advance_pulse(mut s,150,250)==0 && s.pulse_ns==50
+    s.form=Form {}
+    s.mode="direct"
+    assert !pulse_live(s)
+    s.mode="team"
+    s.db.settings.welcome_motion=false
+    assert !pulse_live(s)
+    s.db.settings.welcome_motion=true
+    agency.post(mut s.db,101,0,0,102,"message","Start",1)
+    assert !pulse_live(s)
+    let peak:f32=54.0
+    let low:f32=0.0
+    let last=breath_at(0).top
+    for frame in 0..361u64 {
+        let breath=breath_at(frame*BREATH_NS/360)
+        let y=breath.top
+        assert (y-last).abs()<0.07
+        let crest=WELCOME_WATER.y-185.0*WELCOME_WATER.scale*WELCOME_WATER.depth
+        assert y>2.0 && y+28.5*WELCOME_SCALE+2.0<crest
+        assert WELCOME_WATER.y+185.0*WELCOME_WATER.scale*WELCOME_WATER.depth+1.9<108.0
+        assert breath.shine>0.24 && breath.shine<0.64
+        last=y
+        if y<peak { peak=y }
+        if y>low { low=y }
+    }
+    assert low-peak>6.0 && low-peak<6.3
+    assert last==breath_at(0).top
+    assert breath_at(BREATH_NS).shine==breath_at(0).shine
+    assert breath_at(BREATH_NS).ripple==breath_at(0).ripple
+}

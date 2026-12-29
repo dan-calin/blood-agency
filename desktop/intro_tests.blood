@@ -1,0 +1,58 @@
+namespace studio
+
+test "startup plays once then hands off to the breathing drop" {
+    let s=initial(agency.agency_store(),"qa",100)
+    s.pulse_window=true
+    s.intro_ns=0
+    let start=advance_intro(mut s,0,200)
+    assert start==200 && !pulse_live(s)
+    let _=advance_intro(mut s,start,200+INTRO_NS/2)
+    assert s.intro_ns==INTRO_NS/2 && !pulse_live(s)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let mark=ui.key("root").child("intro").child("ink")
+    let bounds=scene.rect_of(mark) ?? ui.Rect.new(0.0,0.0,0.0,0.0)
+    assert bounds.x==440.0 && bounds.y==295.0 && bounds.w==440.0
+    let _=advance_intro(mut s,start,200+INTRO_NS+5000)
+    // Match the runner's invalidation on the final frame.
+    scene.invalidate()
+    frame(mut scene,s)
+    assert scene.rect_of(mark).is_none()
+    assert scene.rect_of(work_area().child("chat").child("welcome").child("welcome-drop")).is_some()
+    assert pulse_live(s)
+    open_room(mut s,s.room)
+    let _=advance_intro(mut s,0,400)
+    assert s.intro_ns==INTRO_NS && pulse_live(s)
+}
+
+test "a compact window shows the same breathing drop without moving the starters or editor" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    frame(mut scene,s)
+    let chat=work_area().child("chat")
+    let welcome=chat.child("welcome")
+    let mark=scene.rect_of(welcome.child("welcome-drop")) ?? ui.Rect.new(0.0,0.0,0.0,0.0)
+    let starts=scene.rect_of(welcome.child("starts")) ?? ui.Rect.new(0.0,0.0,0.0,0.0)
+    let dock=scene.rect_of(chat.child("dock")) ?? ui.Rect.new(0.0,0.0,0.0,0.0)
+    assert mark.h>60.0 && mark.h<70.0 && mark.y>=60.0
+    assert mark.bottom()<starts.y && starts.bottom()<dock.y && dock.bottom()<=580.0
+    s.pulse_ns=BREATH_NS/4
+    scene.invalidate()
+    frame(mut scene,s)
+    assert scene.rect_of(welcome.child("starts"))==.Some(starts)
+    assert scene.rect_of(chat.child("dock"))==.Some(dock)
+}
+
+test "startup swallows only its dismiss click or Escape, preserving drafts" {
+    let s=initial(agency.agency_store(),"qa",100)
+    let scene=ui.Scene.open<Msg>(2048,900.0,620.0)
+    s.intro_ns=INTRO_NS/2
+    s.draft="Already typing"
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,work_area().child("chat").child("dock").child("composer").child("toolbar").child("mode"))
+    assert s.form.page.is_empty() && s.intro_ns==INTRO_NS
+    s.intro_ns=INTRO_NS/3
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.intro_ns==INTRO_NS && s.draft=="Already typing" && s.db.missions.is_empty()
+}

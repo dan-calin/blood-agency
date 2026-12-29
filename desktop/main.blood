@@ -1,0 +1,424 @@
+namespace studio
+
+priv enum Msg {
+    Tap { key: str, id: u64 = 0 }
+    Context {kind:str,id:u64,x:f32,y:f32}
+    Change { key: str, text: str }
+    Edit { change:ui.FieldChange }
+    Write { ev:ui.InputEvent,cols:u64,rows:u64,cell:f32 }
+    Viewport { focused: bool, height: f32 }
+    Tick
+    Exit
+}
+
+priv fn act(key: str, id: u64 = 0) -> Msg { .Tap { key: key.clone(), id } }
+
+priv struct Form {
+    sections:Vec<ReadingSection>=[]
+    section:u64=0
+    recipient_page:u64=0
+    contents:bool=false
+    original:bool=false
+    page: str = ""
+    id: u64 = 0
+    name: str = ""
+    role: str = ""
+    body: str = ""
+    summary: str = ""
+    endpoint: str = ""
+    env: str = ""
+    kind: str = ""
+    menu: str = ""
+    parent: u64 = 0
+    provider: u64 = 0
+    model:str=""
+    effort:str=""
+    active: bool = true
+    browser: bool = false
+    web_checks: bool = true
+    reviewer:u64=0
+    candidate:u64=0
+    limit_calls:bool=false
+    limit_time:bool=false
+    idle_minutes:str=""
+    flag: bool = false
+    cpu_only: bool = false
+    skills: Vec<u64> = []
+    limit: u64 = 12
+}
+
+// The intended recipient stays with the draft, even during a team run.
+priv struct RoomDraft {
+    text:str=""
+    recipient:u64=0
+    mode:str=""
+    files:Vec<agency.Picked>=[]
+}
+
+priv struct State {
+    tour:Tour=Tour {}
+    db: agency.Store
+    rt: agency.Runtime
+    codex_models:Vec<agency.ModelChoice>=[]
+    project: u64 = 100
+    room: u64 = 101
+    recipient: u64 = 102
+    mode: str = "team"
+    draft: str = ""
+    entry:ui.TextField=ui.TextField {}
+    writing:Writing=Writing {}
+    drafts: Map<u64, RoomDraft> = []
+    open_updates: Vec<u64> = []
+    older_updates: Map<u64,u64> = []
+    picks: Vec<agency.Picked> = []
+    drop_hover:bool=false
+    voice: agency.Voice = agency.Voice {}
+    voice_room:u64=0
+    voice_recipient:u64=0
+    voice_mode:str=""
+    voice_intent:str=""
+    voice_ok: bool = false
+    has_turbo: bool = false
+    has_gpu: bool = false
+    pending_file: agency.Attachment = agency.Attachment {}
+    pending_room: u64 = 0
+    previews:Vec<Preview>=[]
+    preview_requests:Vec<agency.Attachment>=[]
+    local_files:Vec<FileChoice>=[]
+    page: str = "chat"
+    form: Form = Form {}
+    menu:ContextMenu=ContextMenu {}
+    info: str = ""
+    error: str = ""
+    req: str = ""
+    req_id: u64 = 0
+    now: u64 = 0
+    pulse_window: bool = false
+    pulse_ns: u64 = 0
+    intro_ns: u64 = INTRO_NS
+    run: u64 = 0
+    topic: u64 = 0
+    proposals: bool = false
+    filter: str = ""
+    board_tab:str="runs"
+    board_filter:str=""
+    board_room:bool=false
+    board_limit:u64=15
+    side:Inspector=Inspector {}
+    open_app:u64=0
+    app_running:bool=false
+    html_image:ui.ImageId=ui.ImageId.none()
+    run_titles:Map<u64,str>=[]
+    title_index:u64=0
+    first_new: u64 = 0
+    viewed: Map<u64,u64> = []
+    seen_posts: u64 = 0
+    seen_room: u64 = 0
+    transcript_width: f32 = 0.0
+    transcript_pinned: bool = false
+    limit: u64 = 15
+    show_team: bool = true
+    provider_status: Vec<str> = []
+    browser_ok: bool = false
+    catalog: Vec<agency.SkillSource> = []
+    discovering: bool = false
+    read_only: bool = false
+    lock_note: str = ""
+    focus: str = ""
+    collapsed: Vec<u64> = []
+    quit_after: u64 = 0
+}
+
+priv fn initial(move data: agency.Store, home: str, at: u64) -> State {
+    let db = move data
+    // A project configured from the CLI is already past initial setup.
+    if db.settings.welcome_pending && !agency.starter_available(db) {db.settings.welcome_pending=false}
+    let rt = agency.runtime(home, db)
+    let id = agency.first_project(db)
+    let room = agency.room_for(db, id)
+    let lead = db.projects[agency.find_project(db,id) ?? 0].lead
+    let first_new=db.next_id
+    let s=State { db: move db, rt: move rt, now: at, project: id, room, recipient: lead,first_new }
+    follow_run(mut s)
+    move s
+}
+
+priv fn current_project(s: State) -> u64 { agency.find_project(s.db, s.project) ?? 0 }
+priv fn current_room(s: State) -> u64 { agency.find_room(s.db, s.room) ?? 0 }
+priv fn is_direct(s: State) -> bool { s.db.rooms[current_room(s)].direct > 0 }
+priv fn lead(s: State) -> u64 { s.db.projects[current_project(s)].lead }
+
+// The welcome mark has no work to do in a conversation, a modal or
+// a background window. Leave the separate worker timers alone.
+priv fn pulse_live(s: State) -> bool {
+    if s.tour.step!=0 { return false }
+    if s.intro_ns<INTRO_NS { return false }
+    if agency.voice_busy(s.voice) { return false }
+    if !s.pulse_window || !s.db.settings.welcome_motion || s.page != "chat" || s.mode == "direct" || !s.form.page.is_empty() { return false }
+    for p in s.db.posts { if p.room == s.room { return false } }
+    true
+}
+
+priv fn advance_pulse(mut s: State, previous: u64, now: u64) -> u64 {
+    if !pulse_live(s) { return 0 }
+    if previous != 0 && now > previous {
+        // Skip time spent suspended instead of jumping forward on wake.
+        let delta = std.num.min<u64>(now - previous, 100_000_000)
+        s.pulse_ns = (s.pulse_ns + delta) % BREATH_NS
+    }
+    now
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u64, Msg>) {
+    let title = if agency.pending(s.db) > 0 { "Blood Agency  ·  Input needed" } else { "Blood Agency" }
+    sh.window_with(1, title, ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1320.0, 850.0), min: .Some(ui.app.Size.new(840.0, 580.0)) }
+        capacity: 2048
+    })
+    sh.on_change(|info| Msg.Viewport { focused: info.focused, height: info.h })
+    if s.intro_ns<INTRO_NS || pulse_live(s) { sh.every("welcome-pulse", std.time.nanos(16_666_667), .Tick) }
+    if s.app_running || s.open_app!=0 || s.rt.running > 0 || agency.has_work(s.db) || !s.req.is_empty() || agency.voice_busy(s.voice) || agency.rendering(s.side.html) || s.focus=="message" || s.quit_after != 0 {
+        sh.every("work", std.time.millis(65), .Tick)
+    } else if !s.db.posts.is_empty() {
+        sh.every("age", std.time.millis(30000), .Tick)
+    }
+    if agency.has_work(s.db) && !s.read_only { sh.on_close(act("close")) }
+}
+
+priv fn inspect_providers(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    s.codex_models=agency.codex_catalog()
+    index_message_titles(mut s)
+    s.provider_status = []
+    for p in s.db.providers { s.provider_status.push(agency.available(p)) }
+    s.browser_ok = !agency.locate("blood-browser").is_empty()
+    s.voice_ok = agency.voice_ready()
+    s.has_turbo = s.voice_ok && agency.voice_turbo()
+    s.has_gpu = s.voice_ok && agency.voice_gpu_ready()
+}
+
+priv fn capture(mut s: State, path: str, width: f32, height: f32) -> u8
+    needs { ui.WindowHost,ui.desktop.Host,std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Clock } {
+    let native = ui.Window.open(width, height, "Blood Agency", .Dark, .Headless)
+    if !native.is_open() { return 3 }
+    defer native.close()
+    if s.side.file!=0 {
+        let _=side_request(mut s,0,"load-delivery")
+        let jobs=Vec.new_linear<agency.Flight>()
+        let deadline=agency.now()+11000
+        while agency.rendering(s.side.html) && s.side.html.phase!="image" && agency.now()<deadline {
+            jobs=agency.preview_poll(mut s.side.html,move jobs,agency.now())
+            if s.side.html.phase=="running" { std.time.sleep(std.time.millis(16)) }
+        }
+        agency.close_all(move jobs)
+        let _=sync_render(mut s,mut native)
+        if !s.side.html.phase.is_empty() && s.side.html.phase!="shown" { return 7 }
+    }
+    let scene = ui.Scene.open<Msg>(2048, width, height)
+    let kind = scene.step_host_with(s, mut native, render)
+    if sync_tour(mut s,mut scene) || (s.tour.step==0 && s.page=="chat" && !narrow_inspector(s,width) && follow_chat(mut scene,mut s)) {
+        scene.invalidate()
+        kind=scene.step_host_with(s,mut native,render)
+    }
+    let _ = native.present_offscreen(mut scene, kind, false)
+    if native.screenshot(path) { 0 } else { 4 }
+}
+
+priv fn draw(_w: u64, s: State, mut v: ui.View<Msg>) {
+    render(s, mut v)
+}
+
+priv fn run(mut s: State) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, TransferHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let runner = ui.app.Runner.open<u64, Msg>()
+    defer runner.close()
+    let jobs = Vec.new_linear<agency.Flight>()
+    let voice_jobs=Vec.new_linear<agency.Flight>()
+    let preview_jobs=Vec.new_linear<agency.Flight>()
+    let apps=Vec.new_linear<agency.Flight>()
+    let error = false
+    let last_frame: u64 = 0
+    let intro_start:u64=0
+    let voice_frame:u64=0
+    while runner.next(mut s, shell, draw, update) {
+        if runner.open_error_count() > 0 { error = true; break }
+        let now=runner.now_ns()
+        if s.intro_ns<INTRO_NS {
+            intro_start=advance_intro(mut s,intro_start,now)
+            if s.intro_ns==INTRO_NS { runner.invalidate_all() }
+        }
+        last_frame = advance_pulse(mut s, last_frame, now)
+        s.now = agency.now()
+        if s.open_app!=0 || apps.len_linear()>0 {
+            let launch=agency.Launch {}
+            if s.open_app!=0 {
+                let allowed=if agency.find_artifact(s.db,s.open_app) is .Some(f) { can_inspect(s,s.db.artifacts[f].task) }
+                    else { false }
+                if allowed { launch=agency.app_request(s.rt.home,s.db,s.open_app,"open") }
+                s.open_app=0
+            }
+            let before=s.error.clone()
+            let was_running=s.app_running
+            apps=agency.app_windows(move apps,mut s.error,launch,s.now)
+            s.app_running=apps.len_linear()>0
+            if s.error!=before || was_running!=s.app_running { runner.invalidate_all() }
+        }
+        if s.title_index<s.db.posts.len() { index_message_titles(mut s);runner.invalidate_all() }
+        if s.side.task!=0 && !can_inspect(s,s.side.task) { s.side=Inspector {} }
+        if s.quit_after != 0 && s.now >= s.quit_after { break }
+        if !s.req.is_empty() {
+            if s.req=="paste-message" && runner.find_slot(1) is .Some(slot) && runner.take_slot(slot) is .Some(window) {
+                capture_paste_selection(mut s,window.session.scene)
+                runner.restore_slot(slot,move window)
+            }
+            handle_request(mut s,runner.window_handle(1))
+            runner.invalidate_all()
+        }
+        if agency.voice_busy(s.voice) && !voice_target_current(s) { reset_voice(mut s) }
+        if agency.rendering(s.side.html) || preview_jobs.len_linear()>0 {
+            let phase=s.side.html.phase.clone()
+            preview_jobs=agency.preview_poll(mut s.side.html,move preview_jobs,s.now)
+            if phase!=s.side.html.phase { runner.invalidate_all() }
+        }
+        let handle=runner.window_handle(1)
+        if runner.find_slot(1) is .Some(slot) && runner.take_slot(slot) is .Some(window) {
+            let changed= !s.tour.alone && drop_zone(mut s,handle,window.session.scene)
+            if sync_render(mut s,mut window.sh) { changed=true;window.session.dirty=true }
+            if sync_tour(mut s,mut window.session.scene) { changed=true;window.session.dirty=true }
+            if s.tour.step==0 && sync_transcript(mut window.session.scene,mut s) { window.session.dirty=true }
+            runner.restore_slot(slot,move window)
+            if changed { runner.invalidate_all() }
+        }
+        if !s.preview_requests.is_empty() && runner.find_slot(1) is .Some(slot) && runner.take_slot(slot) is .Some(window) {
+            upload_previews(mut s,mut window.sh)
+            window.session.dirty=true
+            runner.restore_slot(slot,move window)
+            runner.invalidate_all()
+        }
+        if agency.voice_busy(s.voice) || voice_jobs.len_linear()>0 {
+            let phase=s.voice.phase.clone()
+            voice_jobs=agency.voice_poll(mut s.voice,move voice_jobs,s.now)
+            finish_voice(mut s)
+            if s.voice.phase!=phase || (agency.voice_busy(s.voice) && s.now>=voice_frame+80) {
+                voice_frame=s.now
+                runner.invalidate_all()
+            }
+        }
+        if s.read_only || s.tour.alone { continue }
+        if s.rt.dirty || s.rt.test_alert || s.rt.local_models.pending || agency.role_pending(s.rt.role) || s.rt.test_provider!=0 || s.rt.running > 0 || agency.has_work(s.db) {
+            let revision = s.db.revision
+            let before = s.rt.running
+            let notice = s.rt.notice.clone()
+            let drafting = s.rt.role.active || agency.role_pending(s.rt.role)
+            let listing=s.rt.local_models.active || s.rt.local_models.pending
+            jobs = agency.pump(mut s.db, mut s.rt, move jobs, s.now)
+            if s.db.revision != revision || s.rt.running != before || s.rt.notice!=notice || drafting!=s.rt.role.active || listing!=s.rt.local_models.active || !s.rt.error.is_empty() {
+                runner.invalidate_all()
+            }
+        }
+    }
+    agency.close_all(move voice_jobs)
+    agency.close_all(move preview_jobs)
+    agency.close_all(move apps)
+    agency.close_all(move jobs)
+    if !s.read_only && !s.tour.alone {
+        let _ = agency.flush(mut s.db, mut s.rt)
+    }
+    if error { 2 } else { 0 }
+}
+
+priv fn start_app(args: Vec<str>) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, TransferHost, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let home = agency.data_home()
+    let at = agency.now()
+    if !args.is_empty() && (args[0]=="--tour" || args[0]=="--demo") {
+        // Older shortcuts must also stay outside the user's live workspace.
+        if args.len()!=1 {return 2}
+        let s=initial(agency.agency_store(),"",at)
+        start_tour(mut s,1,true)
+        return run(mut s)
+    }
+    if args.len() >= 2 && args[0] == "--snapshot" {
+        let source = agency.agency_store()
+        if args.contains("--current") {
+            let loaded = agency.open_store(home)
+            if !loaded.error.is_empty() { return 6 }
+            source=loaded.db.clone()
+        }
+        let s = initial(move source, home, at)
+        inspect_providers(mut s)
+        if args.len()>=3 && args[2]=="tour" {
+            start_tour(mut s,if args.len()>=6 {agency.number(args[5])} else {1})
+        } else if args.len()>=3 {
+            if args[2].starts_with("edit-") {
+                let page = args[2].replace("edit-", "")
+                open_form(mut s, page, if args.len()>=6 { agency.number(args[5]) } else { 0 })
+            } else if args[2]=="visual" {
+                open_form(mut s,"project",s.project)
+                review_setup(mut s)
+            } else { s.page = args[2].clone() }
+        }
+        if args.len()>=6 && s.tour.step==0 {
+            if s.page=="intro" {
+                s.page="chat"
+                s.intro_ns=std.num.min<u64>(agency.number(args[5]),INTRO_NS/1_000_000)*1_000_000
+            }
+            if s.page=="reader" {
+                s.page="chat"
+                read_message(mut s,"read-task",agency.number(args[5]),if args.len()>=7 { agency.number(args[6]) } else { 0 })
+            }
+            if s.page=="memory" { s.topic=agency.number(args[5]) }
+            if s.page=="run" { show_run(mut s,agency.number(args[5])) }
+            if s.page=="board" && agency.number(args[5])!=0 { s.board_filter=args[5].clone() }
+            if s.page=="delivery" || s.page=="task" || s.page=="preview" || s.page=="changes" {
+                let preview=s.page=="preview"
+                let changes=s.page=="changes"
+                let file=s.page!="task"
+                if !locate_work(mut s,agency.number(args[5]),file) { return 6 }
+                if preview || changes {
+                    let room=agency.task_room(s.db,s.side.task)
+                    s.room=room
+                    s.page="chat"
+                    s.side.app=preview
+                    s.side.mobile=args.contains("--mobile")
+                    s.side.changes=changes
+                }
+            }
+        }
+        let w = if args.len() >= 4 { agency.number(args[3]).to_f32() } else { 1320.0 }
+        let h = if args.len() >= 5 { agency.number(args[4]).to_f32() } else { 850.0 }
+        return capture(mut s, args[1], w, h)
+    }
+    if !agency.prepare_home(home) { return 6 }
+    let guard = std.sys.Fs.try_lock_path(agency.store_path(home)) ?? .None
+    let .Some(lock) = move guard else {
+        let db = agency.open_store(home)
+        let source=if db.error.is_empty() { db.db.clone() } else { agency.agency_store() }
+        let s=initial(move source,home,at)
+        s.read_only = true
+        s.lock_note = "The workspace is already open. Close the other writer and reopen Blood Agency."
+        inspect_providers(mut s)
+        start_at(mut s,args)
+        return run(mut s)
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let loaded = agency.open_store(home)
+    if !loaded.error.is_empty() {
+        let s = initial(agency.agency_store(), home, at)
+        s.read_only = true
+        s.lock_note = loaded.error.clone()
+        return run(mut s)
+    }
+    let s = initial(loaded.db.clone(), home, at)
+    inspect_providers(mut s)
+    if agency.recover(mut s.db, at) || loaded.fresh { s.rt.dirty = true }
+    start_at(mut s,args)
+    if args.is_empty() && !show_start(s) && agency.play_intro(s.db.settings) { s.intro_ns=0 }
+    if args.len() >= 1 && args[0] == "--smoke" { s.quit_after = at + 1650 }
+    run(mut s)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, TransferHost } {
+        start_app(std.os.args())
+    }
+}

@@ -1,0 +1,227 @@
+namespace studio
+
+priv fn choice(mut v: ui.View<Msg>, key: str, title: str, checked: bool, move action: Msg) {
+    let st = hover(mut v, if checked { PINK_BG } else { SOFT }, 7.0, if checked { 0xa0374d } else { 0x35353b })
+    v.row(key,ui.Box { h: .Fixed(34.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets.xy(9.0,0.0) }) { mut v =>
+        if checked { icon(mut v,"check","check",ROSE) }
+        label(mut v,"label",title,13.0,if checked { TEXT } else { SUB },ui.FACE_MEDIUM)
+    }
+    v.on_click(move action)
+    v.describe_radio(checked)
+}
+
+priv fn subgroup(mut v: ui.View<Msg>, key: str, title: str, open: bool, move msg: Msg) {
+    let st = hover(mut v,BG,7.0,INPUT_EDGE)
+    v.row(key,ui.Box { h: .Fixed(38.0), style: st, pad: ui.Insets.xy(11.0,0.0), align: .Center }) { mut v =>
+        label(mut v,"name",agency.compact(title,27),14.0,TEXT)
+        v.space()
+        icon(mut v,"symbol",if open { "close" } else { "down" })
+    }
+    v.on_click(move msg)
+}
+
+priv fn dept_name(db: agency.Store, id: u64) -> str {
+    for d in db.departments { if d.id==id { return d.name.clone() } }
+    "Project office"
+}
+
+priv fn draft_fields(s: State, mut v:ui.View<Msg>) {
+    let provider=agency.provider_name(s.db,s.form.provider)
+    if !s.form.model.is_empty() || !s.form.effort.is_empty() { provider.push(" (${agent_model_label(s.form.model,s.form.effort)})") }
+    let draft=s.rt.role
+    if !draft.text.is_empty() {
+        paragraph(mut v,"detail","Review the instructions from $provider. Using them replaces the editable text in the profile. Save the profile when you are ready.",13.5,MUTE)
+        rule(mut v)
+        paragraph(mut v,"draft",draft.text,14.5,TEXT)
+        return
+    }
+    label(mut v,"job",agency.compact(s.form.role,48),16.0,TEXT,ui.FACE_SEMIBOLD)
+    paragraph(mut v,"summary",s.form.summary,14.5,SUB)
+    rule(mut v)
+    if draft.active || agency.role_pending(draft) {
+        paragraph(mut v,"status","Waiting for $provider… You can go back to cancel. An in-flight request may still count toward your quota.",14.0,SUB)
+    } else {
+        paragraph(mut v,"details","Send only this job title and description to $provider to draft the instructions. This uses one provider request and may incur a charge. You can review the result before using it.",14.0,SUB)
+        if !draft.error.is_empty() { paragraph(mut v,"issue",draft.error,14.0,ROSE) }
+    }
+}
+
+priv fn agent_fields(s: State, mut v: ui.View<Msg>) {
+    if s.form.menu=="role-draft" { draft_fields(s,mut v);return }
+    let f = s.form
+    v.row("identity",ui.Box.row(13.0)) { mut v =>
+        field(mut v,"name","Name","e.g. Sage",f.name)
+        field(mut v,"role","Job title","e.g. QA engineer",f.role)
+    }
+    v.row("links",ui.Box.row(13.0)) { mut v =>
+        v.col("team",ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v,"label","Department",13.0,SUB,ui.FACE_MEDIUM)
+            subgroup(mut v,"select",dept_name(s.db,f.parent),f.menu=="department",act("menu-department"))
+        }
+        v.col("provider",ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v,"label","Provider",13.0,SUB,ui.FACE_MEDIUM)
+            subgroup(mut v,"select",agency.provider_name(s.db,f.provider),f.menu=="provider",act("menu-provider"))
+        }
+    }
+    if f.menu=="department" {
+        v.col("departments",ui.Box { gap: 5.0 }) { mut v =>
+            choice(mut v,"office","Project office",f.parent==0,act("parent"))
+            for d in s.db.departments {
+                if d.project==s.project { choice(mut v,"dept-${d.id}",d.name,d.id==f.parent,act("parent",d.id)) }
+            }
+        }
+    }
+    if f.menu=="provider" {
+        v.col("providers",ui.Box { gap: 5.0 }) { mut v =>
+            for p in s.db.providers {
+                let title = if p.enabled { p.name.clone() } else { "${p.name}  ·  Disabled" }
+                choice(mut v,"provider-${p.id}",title,p.id==f.provider,act("provider",p.id))
+            }
+        }
+    }
+    model_fields(s,mut v)
+    rule(mut v,"autofill")
+    v.col("assist",ui.Box { gap: 7.0 }) { mut v =>
+        v.row("caption",ui.Box.row(6.0)) { mut v =>
+            icon(mut v,"star","spark",ROSE)
+            label(mut v,"name","Describe the job in your own words",13.5,TEXT,ui.FACE_MEDIUM)
+        }
+        v.row("generate",ui.Box.row(8.0)) { mut v =>
+            input(mut v,"summary","What should this person own?",f.summary)
+            button(mut v,"autofill","Autofill summary",act("suggest"))
+            button(mut v,"draft-ai","Use AI…",act("draft-ai"))
+        }
+        paragraph(mut v,"help","Autofill uses a local template. Use AI opens a preview before sending.",12.0,MUTE)
+    }
+    writing_field(s,mut v,"Instructions","Responsibilities, boundaries and definition of done",5)
+    v.col("skill-set",ui.Box { gap: 6.0 }) { mut v =>
+        label(mut v,"label","Skills",13.0,SUB,ui.FACE_MEDIUM)
+        let count = f.skills.len()
+        let text = if count==0 { "Choose skills" } else if count==1 { "1 skill assigned" } else { "$count skills assigned" }
+        subgroup(mut v,"select",text,f.menu=="skills",act("menu-skills"))
+        if f.menu=="skills" {
+            for item in s.db.skills {
+                toggler(mut v,"skill-${item.id}",agency.compact(item.name,50),f.skills.contains(item.id),act("assign",item.id))
+            }
+        }
+    }
+    v.col("authorities",ui.Box { gap: 1.0 }) { mut v =>
+        toggler(mut v,"browser",if s.db.settings.browser { "Allow Blood Browser" } else { "Allow Blood Browser when enabled in Settings" },f.browser,act("browser"))
+        if f.id==lead(s) {
+            paragraph(mut v,"lead","This is your project lead. Appoint another agent to transfer leadership.",13.0,MUTE)
+        } else {
+            toggler(mut v,"lead","Make this agent the project lead",f.flag,act("flag"))
+            toggler(mut v,"active","Active",f.active,act("active"))
+        }
+    }
+}
+
+priv fn group_field(s:State,mut v:ui.View<Msg>) {
+    let f = s.form
+    let title = "Choose group"
+    for g in s.db.groups { if g.id==f.parent { title = g.name.clone() } }
+    v.col("groups",ui.Box { gap: 7.0 }) { mut v =>
+        label(mut v,"label","Group",13.0,SUB,ui.FACE_MEDIUM)
+        subgroup(mut v,"current",agency.compact(title,if f.id==0 { 22 } else { 27 }),f.menu=="groups",act("menu-groups"))
+        if f.menu=="groups" {
+            for g in s.db.groups {
+                choice(mut v,"group-${g.id}",agency.compact(g.name,if f.id==0 { 22 } else { 42 }),g.id==f.parent,act("parent",g.id))
+            }
+        }
+    }
+}
+
+priv fn project_fields(s: State, mut v: ui.View<Msg>) {
+    let f=s.form
+    if f.menu=="visual" { visual_consent(s,mut v);return }
+    if f.id==0 {
+        v.row("identity",ui.Box { gap:14.0 }) { mut v =>
+            field(mut v,"name","Project name","e.g. Summer launch",f.name)
+            group_field(s,mut v)
+        }
+    } else {
+        field(mut v,"name","Project name","e.g. Summer launch",f.name)
+        group_field(s,mut v)
+    }
+    writing_field(s,mut v,"Project brief","Goals and context shared with the team",3)
+    browser_setting(mut v,f.web_checks)
+    if f.id==0 { preset_picker(s,mut v) }
+    else if f.web_checks { visual_setting(s,mut v) }
+}
+
+priv fn browser_setting(mut v:ui.View<Msg>,enabled:bool) {
+    v.col("web",ui.Box {gap:4.0}) { mut v =>
+        toggler(mut v,"toggle","Test web apps before delivery",enabled,act("web-checks"))
+        paragraph(mut v,"info",if enabled { "New runs test desktop and mobile offline. Fixes use the same budget." } else { "New runs skip browser checks. Your repository checks still apply." },12.5,MUTE)
+    }
+}
+
+priv fn provider_fields(f: Form, mut v: ui.View<Msg>) {
+    if f.id==0 {
+        v.row("kinds",ui.Box.row(9.0)) { mut v =>
+            choice(mut v,"custom","Custom endpoint",f.kind=="custom",act("type"))
+            choice(mut v,"local","Local model",f.kind=="local",act("type",1))
+        }
+    }
+    field(mut v,"name","Display name","e.g. Office model",f.name)
+    if f.kind=="local" || f.kind=="custom" {
+        let url = if f.kind=="local" { "http://127.0.0.1:11434/v1/chat/completions" } else { "https://example.com/v1/chat/completions" }
+        field(mut v,"endpoint","Chat completions URL",url,f.endpoint)
+        field(mut v,"role","Model ID","Exact model name",f.role)
+        field(mut v,"env","API key environment variable","Optional, e.g. AGENCY_API_KEY",f.env)
+        paragraph(mut v,"secret","Only enter the variable name. Keep passwords and keys outside Blood Agency.",13.0,MUTE)
+    } else {
+        field(mut v,"role","Model override","Use the CLI default",f.role)
+        let command = if f.kind=="codex" { "codex login" } else { "claude auth login" }
+        paragraph(mut v,"help","Uses the CLI session on this device. Sign in with $command in a terminal, then refresh Providers.",13.0,MUTE)
+    }
+    toggler(mut v,"active","Enabled",f.active,act("active"))
+}
+
+priv fn limits_fields(f: Form, mut v: ui.View<Msg>) {
+    v.col("policy",ui.Box {gap:6.0}) { mut v =>
+        v.row("heading",ui.Box.row(8.0)) { mut v =>
+            label(mut v,"name","All projects",15.0,TEXT,ui.FACE_SEMIBOLD)
+            if !f.limit_calls && !f.limit_time { badge(mut v,"state","Persistent · Unlimited",AMBER) }
+        }
+        paragraph(mut v,"intro","Limits apply to new runs and extensions. Direct allows up to 5 calls and Team up to 12, both within 60 minutes. Lower limits apply to all modes.",13.0,SUB)
+        toggler(mut v,"limit-calls","Limit model calls",f.limit_calls,act("limit-calls"))
+        if f.limit_calls { field(mut v,"role","Model calls per run   ·   1–250","30",f.role) }
+        toggler(mut v,"limit-time","Limit run time",f.limit_time,act("limit-time"))
+        if f.limit_time { field(mut v,"body","Minutes per run   ·   1–1440","90",f.body) }
+        paragraph(mut v,"cost","Each model attempt counts, including retries. Git and browser checks use no calls. Unlimited runs can still use provider quota.",12.5,MUTE)
+    }
+    rule(mut v,"guard-line")
+    v.col("safety",ui.Box {gap:7.0}) { mut v =>
+        label(mut v,"name","Loop protection is always on",14.0,TEXT,ui.FACE_MEDIUM)
+        paragraph(mut v,"guard","Repeated work pauses in Inbox. In Persistent, the idle timer restarts whenever the provider process sends output.",13.0,SUB)
+    }
+    v.row("top",ui.Box.row(12.0)) { mut v =>
+        field(mut v,"idle-minutes","Idle timeout (min)","15",f.idle_minutes)
+        field(mut v,"env","Retries   ·   0–3","1",f.env)
+        field(mut v,"name","Parallel tasks   ·   1–8","3",f.name)
+    }
+    field(mut v,"endpoint","Allowed browser hosts","example.org,example.com",f.endpoint)
+    paragraph(mut v,"detail","Public browsing also needs permission in Settings and on each agent.",12.5,MUTE)
+}
+
+priv fn skill_fields(s: State, mut v: ui.View<Msg>) {
+    let f=s.form
+    if f.id>0 {
+        paragraph(mut v,"instructions",f.body,14.5,TEXT)
+        rule(mut v)
+        paragraph(mut v,"tip","Assign this skill to an agent from Team.",13.0,MUTE)
+        return
+    }
+    field(mut v,"name","Skill name","e.g. Accessibility review",f.name)
+    v.col("import",ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v,"title","Import a document",13.0,SUB,ui.FACE_MEDIUM)
+        v.row("pick",ui.Box.row(8.0)) { mut v =>
+            input(mut v,"endpoint","Path to SKILL.md",f.endpoint)
+            if std.os.target() is .Windows { button(mut v,"pick","Browse",act("import")) }
+            button(mut v,"load","Load",act("read"))
+        }
+        paragraph(mut v,"help","Review instructions before assigning them. Only text is imported. No scripts run.",12.5,MUTE)
+    }
+    writing_field(s,mut v,"Instructions","Paste or write your instructions here",8)
+}

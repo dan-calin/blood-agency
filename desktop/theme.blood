@@ -1,0 +1,117 @@
+namespace studio
+
+priv const BG: u32 = 0x101011
+priv const RAIL: u32 = 0x171719
+priv const CARD: u32 = 0x1d1d20
+priv const LINE: u32 = 0x2d2d31
+priv const SOFT: u32 = 0x252529
+priv const TEXT: u32 = 0xf1efec
+priv const SUB: u32 = 0xc3c2c7
+priv const MUTE: u32 = 0xa5a4ab
+priv const DIM: u32 = 0x919097
+priv const RED: u32 = 0xc61b33
+priv const RED_HOVER: u32 = 0xd21b38
+priv const INPUT_EDGE: u32 = 0x696971
+priv const ROSE: u32 = 0xff6176
+priv const GREEN: u32 = 0x72d6ad
+priv const AMBER: u32 = 0xf1bc72
+priv const PINK_BG: u32 = 0x361f25
+
+priv fn col(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+priv fn panel(mut v: ui.View<Msg>, bg: u32, radius: f32 = 0.0, edge: u32 = 0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(col(bg)), radius,
+        border: .Some(col(edge)), border_w: if edge == 0 { 0.0 } else { 1.0 } })
+}
+
+priv fn hover(mut v: ui.View<Msg>, bg: u32 = 0, radius: f32 = 7.0, edge: u32 = 0) -> ui.StyleId {
+    v.style(ui.Style { bg: if bg == 0 { .None } else { .Some(col(bg)) },
+        hover_bg: .Some(col(if bg == SOFT { 0x313135 } else { SOFT })), pressed_bg: .Some(col(0x343438)),
+        border: .Some(col(edge)), border_w: if edge == 0 { 0.0 } else { 1.0 }, radius })
+}
+
+priv fn style(mut v: ui.View<Msg>, size: f32, ink: u32, face: u8 = 0) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(col(ink)) })
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, text: str, size: f32 = 14.0, ink: u32 = TEXT, face: u8 = 0) {
+    let st = style(mut v, size, ink, face)
+    v.text(key, text, st)
+}
+
+priv fn paragraph(mut v: ui.View<Msg>, key: str, text: str, size: f32 = 14.0, ink: u32 = SUB) {
+    let st = v.style(ui.Style { font: ui.Font { line_height: size * 1.48, ..ui.Font.sized(size, 0) }, color: .Some(col(ink)) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn centered(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: u32, face: u8 = 0) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(col(ink)) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str = "rule") {
+    let st = panel(mut v, LINE)
+    // A separator must not share a retained ID with the control it divides.
+    v.rect("separator-$key", ui.Box { h: .Fixed(1.0), style: st })
+}
+
+priv fn vertical(mut v: ui.View<Msg>, key: str) {
+    let st = panel(mut v, LINE)
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style: st })
+}
+
+priv fn gap(mut v: ui.View<Msg>, key: str, height: f32) {
+    v.spacer(key, .Fixed(1.0), .Fixed(height))
+}
+
+priv fn badge(mut v: ui.View<Msg>, key: str, title: str, ink: u32 = MUTE, bg: u32 = SOFT) {
+    let st = panel(mut v, bg, 5.0)
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 3.0), style: st, align: .Center }) { mut v =>
+        label(mut v, "name", title, 11.5, ink, ui.FACE_MEDIUM)
+    }
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg, primary: bool = false, fill: bool = false) {
+    let bg: u32 = if primary { RED } else { SOFT }
+    let st = v.style(ui.Style { bg: .Some(col(bg)), hover_bg: .Some(col(if primary { RED_HOVER } else { 0x313137 })),
+        pressed_bg: .Some(col(if primary { 0xb61730 } else { 0x3a3a3f })), color: .Some(col(TEXT)),
+        border:.Some(ui.Color.from_rgb(0,0.0)),pressed_border:.Some(col(TEXT)),border_w:2.0,
+        radius: 8.0, font: ui.Font.aligned(13.5, ui.FACE_SEMIBOLD, .Center), pad: ui.Insets.xy(13.0, 7.0) })
+    let width: ui.Sizing = if fill { .Fill } else { .Hug }
+    v.button_box(key, title, width, .Fixed(35.0), st, move msg)
+}
+
+priv fn input(mut v: ui.View<Msg>, key: str, hint: str, value: str, plain: bool = false) {
+    let bg: u32 = if plain { CARD } else { BG }
+    let st = v.style(ui.Style { bg: .Some(col(bg)), pad: ui.Insets.xy(if plain { 1.0 } else { 12.0 }, 5.0),
+        border: .Some(col(if plain { CARD } else { INPUT_EDGE })), hover_border: .Some(col(if plain { CARD } else { 0x898994 })),
+        pressed_border: .Some(col(if plain { CARD } else { ROSE })), border_w: if plain { 0.0 } else { 1.0 }, radius: 7.0,
+        font: ui.Font.sized(if plain { 15.0 } else { 14.0 }, 0), color: .Some(col(if value.is_empty() { MUTE } else { TEXT })),
+        caret_ink: .Some(col(ROSE)) })
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed(38.0), style: st }) { move text =>
+        .Change { key: key.clone(), text: move text }
+    }
+}
+
+priv fn field(mut v: ui.View<Msg>, key: str, title: str, hint: str, value: str) {
+    v.col("field-$key", ui.Box { gap: 6.0 }) { mut v =>
+        label(mut v, "label", title, 13.0, SUB, ui.FACE_MEDIUM)
+        input(mut v, key, hint, value)
+    }
+}
+
+priv fn toggler(mut v: ui.View<Msg>, key: str, title: str, on: bool, move msg: Msg) {
+    let st = hover(mut v)
+    v.row(key, ui.Box { h: .Fixed(38.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: st, gap: 10.0 }) { mut v =>
+        label(mut v, "label", title, 13.5, SUB)
+        v.space()
+        let track = panel(mut v, if on { RED } else { 0x434349 }, 15.0)
+        v.row("rail", ui.Box { w: .Fixed(33.0), h: .Fixed(19.0), pad: ui.Insets.all(2.5), align: .Center,
+            justify: if on { .End } else { .Start }, style: track }) { mut v =>
+            let knob = panel(mut v, 0xffffff, 8.0)
+            v.rect("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob })
+        }
+    }
+    v.on_click(move msg)
+    v.describe_switch(on)
+}

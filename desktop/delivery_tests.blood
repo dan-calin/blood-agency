@@ -1,0 +1,76 @@
+namespace studio
+
+test "project draft launcher prefills a fresh persistent conversation without starting a run" {
+    let s=initial(agency.agency_store(),"qa",1000)
+    start_at(mut s,["--draft","101","persistent","Build my game"])
+    assert s.mode=="persistent" && s.draft=="Build my game" && s.entry.value==s.draft
+    assert s.db.missions.is_empty() && s.db.posts.is_empty() && s.db.queue.is_empty() && !s.rt.dirty
+    let scene=ui.Scene.open<Msg>(2048,1320.0,830.0)
+    frame(mut scene,s)
+    assert s.db.missions.is_empty()
+    input_event(mut scene,mut s,.Key {key:.Enter})
+    assert s.db.missions.is_empty()
+    assert click_node(mut scene,mut s,work_area().child("chat").child("dock").child("composer").child("toolbar").child("send"))
+    assert s.db.missions.len()==1 && s.db.missions[0].mode=="persistent" && s.db.missions[0].goal=="Build my game"
+    start_at(mut s,["--draft","101","persistent","Do not repeat"])
+    assert s.draft.is_empty() && s.db.missions.len()==1
+}
+
+priv fn patch_fixture() -> State {
+    let s=board_fixture()
+    let file=s.db.artifacts[0].id
+    let t=agency.find_task(s.db,132) ?? 0
+    s.db.tasks[t].kind="change"
+    s.db.tasks[t].paths=["engine.js","index.html"]
+    s.db.artifacts[0].name="run-128.patch"
+    s.db.artifacts[0].body="diff --git a/engine.js b/engine.js\n--- a/engine.js\n+++ b/engine.js\n@@ -1,1 +1,1 @@\n-broken\n+working"
+    s.db.posts[s.db.posts.len()-1].deliveries=[file]
+    move s
+}
+
+test "click all four result controls in a compact chat and navigate from preview to changes" {
+    let s=patch_fixture()
+    let artifact=s.db.artifacts[0].id
+    let last=s.db.posts[s.db.posts.len()-1].id
+    assert web_status(s.db,s.db.artifacts[0])=="Browser checks off"
+    s.db.missions[0].web_checks=true
+    assert web_status(s.db,s.db.artifacts[0])=="No browser check recorded"
+    let scene=ui.Scene.open<Msg>(2048,840.0,750.0)
+    frame(mut scene,s)
+    let _=follow_chat(mut scene,mut s)
+    frame(mut scene,s)
+    let row=work_area().child("chat").child("history-101").child("post-$last").child("entry").child("deliveries").child("project-$artifact").child("actions")
+    assert click_node(mut scene,mut s,row.child("open"))
+    assert s.open_app==artifact
+    s.open_app=0
+    assert click_node(mut scene,mut s,row.child("download"))
+    assert s.req=="app-download" && s.req_id==artifact
+    s.req=""
+    assert click_node(mut scene,mut s,row.child("changes"))
+    assert s.side.changes && s.side.file==artifact && s.side.task==132
+    let panel=ui.key("root").child("slide-over").child("inspector")
+    assert click_node(mut scene,mut s,panel.child("heading").child("close"))
+    assert click_node(mut scene,mut s,row.child("preview"))
+    assert s.side.app && s.req=="load-delivery" && s.side.file==artifact
+    assert click_node(mut scene,mut s,panel.child("size").child("mobile"))
+    assert s.side.mobile && s.req=="load-delivery"
+    assert click_node(mut scene,mut s,panel.child("size").child("changes"))
+    assert s.side.changes && !s.side.app
+    let room=agency.room_create(mut s.db,100,0,"Other").id
+    open_room(mut s,room)
+    s.req=""
+    for action in ["app-preview","app-diff","app-open","app-download"] { tap(mut s,action,artifact) }
+    assert s.side.file==0 && s.open_app==0 && s.req.is_empty()
+}
+
+test "project browser policy is editable and preserved in both native dialogs" {
+    let s=initial(agency.agency_store(),"qa",1000)
+    open_form(mut s,"project",100)
+    assert s.form.web_checks
+    tap(mut s,"web-checks",0)
+    assert !s.form.web_checks
+    tap(mut s,"save",0)
+    assert !s.db.projects[0].web_checks && s.rt.dirty
+    open_form(mut s,"repo",0)
+    assert !s.form.web_checks
+}

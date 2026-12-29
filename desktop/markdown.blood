@@ -1,0 +1,160 @@
+namespace studio
+
+// Render a bounded subset with Blood controls. Preserve the original post
+// verbatim for Copy. Only recorded deliveries can be opened from a message.
+priv fn markdown_inline(text:str) -> str {
+    let result=text.replace("**","").replace("`","")
+    if result.contains("](") {
+        let joined=""
+        let remaining=result.clone()
+        for _attempt in 0..12u64 {
+            let .Ok(open)=try std.text.find(remaining,"[") else { break }
+            let .Ok(mid)=try std.text.find(remaining,"](") else { break }
+            if mid<=open { break }
+            let tail=remaining[mid+2..remaining.len()].clone()
+            let .Ok(end)=try std.text.find(tail,")") else { break }
+            let target=tail[0..end].clone()
+            joined.push(remaining[0..open])
+            joined.push(remaining[open+1..mid])
+            if target.starts_with("https://") || target.starts_with("http://") { joined.push(" ($target)") }
+            remaining=tail[end+1..tail.len()].clone()
+        }
+        joined.push(remaining)
+        return move joined
+    }
+    move result
+}
+
+priv fn table_cells(line:str) -> Vec<str> {
+    let cells:Vec<str>=[]
+    let value=line.trim()
+    if !value.contains("|") { return cells }
+    if value.starts_with("|") { value=value[1..value.len()].clone() }
+    if value.ends_with("|") { value=value[0..value.len()-1].clone() }
+    for part in value.split("|") { cells.push(part.trim()) }
+    move cells
+}
+
+priv fn table_rule(line:str,count:u64) -> bool {
+    if count<2 || count>5 { return false }
+    let cells=table_cells(line)
+    if cells.len()!=count { return false }
+    for cell in cells {
+        if !cell.contains("--") || !cell.replace("-","").replace(":","").trim().is_empty() { return false }
+    }
+    true
+}
+
+priv fn markdown_table(mut v:ui.View<Msg>,lines:Vec<str>,start:u64,columns:u64,size:f32) -> u64 {
+    let stop=start+2
+    while stop<lines.len() && stop<start+25 && table_cells(lines[stop]).len()==columns { stop+=1 }
+    v.col("table-$start",ui.Box {gap:2.0}) { mut v =>
+        for i in start..stop {
+            if i==start+1 { continue }
+            let fields=table_cells(lines[i])
+            v.row("row-$i",ui.Box {gap:14.0,pad:ui.Insets.xy(2.0,7.0)}) { mut v =>
+                for j in 0..fields.len() {
+                    let st=style(mut v,size-0.7,if i==start { TEXT } else { SUB },if i==start { ui.FACE_SEMIBOLD } else { 0 })
+                    v.text_box("cell-$j",markdown_inline(fields[j]),.Fill,.Hug,st)
+                }
+            }
+            rule(mut v,"rule-$i")
+        }
+    }
+    stop
+}
+
+priv fn markdown_line(mut v:ui.View<Msg>,line:str,size:f32,ink:u32,links:TextLinks) {
+    let title=line.starts_with("### ") || line.starts_with("## ") || line.starts_with("# ")
+    let bold=line.len()>4 && line.starts_with("**") && line.ends_with("**")
+    if title || bold || reading_heading(line) {
+        let offset:u64=if line.starts_with("### ") { 4 } else if line.starts_with("## ") { 3 } else if title { 2 } else { 0 }
+        let face=style(mut v,size+if title { 2.0 } else { 0.5 },TEXT,ui.FACE_SEMIBOLD)
+        v.text_box("heading",markdown_inline(line[offset..line.len()].clone()),.Fill,.Hug,face)
+        return
+    }
+    if line.starts_with("> ") {
+        let bar=panel(mut v,0x66434b,1.5)
+        v.row("quote",ui.Box {gap:11.0}) { mut v =>
+            v.rect("bar",ui.Box {style:bar,w:.Fixed(3.0),h:.Fill})
+            paragraph(mut v,"value",markdown_inline(line[2..line.len()].clone()),size,SUB)
+        }
+        return
+    }
+    if line=="---" || line=="***" { rule(mut v,"break");return }
+    let tag=case_end(line)
+    if tag!=0 {
+        let marked=line[0..tag].clone()
+        let critical=agency.lower(marked).contains("crit")
+        v.col("case",ui.Box {gap:6.0,pad:ui.Insets.xy(0.0,3.0)}) { mut v =>
+            badge(mut v,"priority",marked,if critical { ROSE } else { AMBER },if critical { PINK_BG } else { SOFT })
+            paragraph(mut v,"description",markdown_inline(line[tag..line.len()].trim()),size,ink)
+        }
+        return
+    }
+    let offset=list_offset(line)
+    if offset!=0 {
+        let point=line.byte(0)<'0' || line.byte(0)>'9'
+        v.row("list",ui.Box {gap:8.0}) { mut v =>
+            v.row("leading",ui.Box {w:.Fixed(if point { 13.0 } else { 24.0 }),justify:.Center}) { mut v =>
+                label(mut v,"mark",if point { "•" } else { line[0..offset-1].clone() },size,if point { MUTE } else { LINK },ui.FACE_MEDIUM)
+            }
+            let item=line[offset..line.len()].clone()
+            if !inline_text(mut v,item,size,ink,links) { paragraph(mut v,"item",markdown_inline(item),size,ink) }
+        }
+        return
+    }
+    if !inline_text(mut v,line,size,ink,links) { paragraph(mut v,"value",markdown_inline(line),size,ink) }
+}
+
+priv fn formatted_text(mut v:ui.View<Msg>,key:str,body:str,size:f32,ink:u32,links:TextLinks=TextLinks {}) {
+    let lines=body.split("\n")
+    v.col(key,ui.Box {gap:9.0}) { mut v =>
+        let i:u64=0
+        let blocks:u64=0
+        let space=false
+        while i<lines.len() {
+            let line=lines[i].trim()
+            if line.is_empty() { i+=1;space=true;continue }
+            if space && blocks>0 { gap(mut v,"space-$i",3.0) }
+            space=false
+            if blocks>=80 {
+                let rest=""
+                for j in i..lines.len() { rest.push(lines[j]); rest.push("\n") }
+                paragraph(mut v,"rest",rest,size,ink)
+                break
+            }
+            blocks+=1
+            if line.starts_with("```") {
+                let start=i
+                i+=1
+                let code=""
+                while i<lines.len() && !lines[i].trim().starts_with("```") {
+                    if !code.is_empty() { code.push("\n") }
+                    code.push(lines[i])
+                    i+=1
+                }
+                let bg=panel(mut v,CARD,7.0,LINE)
+                v.col("code-$start",ui.Box {style:bg,pad:ui.Insets.all(12.0)}) { mut v =>
+                    paragraph(mut v,"code",review_text(code),size-1.0,TEXT)
+                }
+                i+=1
+                continue
+            }
+            if i+1<lines.len() && line.contains("|") && table_rule(lines[i+1],table_cells(line).len()) {
+                i=markdown_table(mut v,lines,i,table_cells(line).len(),size)
+                continue
+            }
+            v.col("line-$i",ui.Box {}) { mut v => markdown_line(mut v,line,size,ink,links) }
+            i+=1
+        }
+    }
+}
+
+priv fn chat_markdown(mut v:ui.View<Msg>,p:agency.Post,links:TextLinks) {
+    if p.kind=="decision" || p.kind=="question" {
+        formatted_text(mut v,"text",p.body,14.5,TEXT,links)
+        return
+    }
+    compact_reply(mut v,"text",p.body,act("read-post",p.id),links,if p.kind=="result" { 660 } else { 355 })
+}

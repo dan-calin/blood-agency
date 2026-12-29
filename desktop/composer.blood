@@ -1,0 +1,192 @@
+namespace studio
+
+priv fn may_steer(s:State,run:u64) -> bool {
+    let .Some(i)=agency.find_mission(s.db,run) else { return false }
+    let m=s.db.missions[i]
+    m.room==s.room && m.status=="active" && m.agent==s.recipient && m.mode==s.mode
+}
+
+priv fn sent(mut s:State,result:agency.Outcome,redirect:u64) {
+    if !result.error.is_empty() { s.error=result.error.clone();return }
+    s.db.settings.welcome_pending=false
+    s.rt.dirty=true
+    s.draft=""
+    s.entry=ui.TextField {}
+    s.picks=[]
+    s.run=if agency.queue_index(s.db,result.id).is_some() { agency.live_run(s.db,s.room) } else { result.id }
+    if redirect!=0 { s.info="Updated the current run. Calls already started still count toward its limit." }
+    s.limit=15
+    s.page="chat"
+    s.focus="message"
+}
+
+priv fn submit(mut s:State,redirect:u64=0) {
+    if !s.req.is_empty() || !s.form.page.is_empty() { return }
+    if redirect!=0 && !may_steer(s,redirect) { s.error="The active run changed. Check the recipient and mode.";return }
+    if !s.picks.is_empty() || agency.long_message(s.draft) {
+        s.pending_room=s.room
+        s.req="submit-files"
+        s.req_id=redirect
+        return
+    }
+    let result=if redirect!=0 { agency.steer(mut s.db,redirect,s.draft,s.now) }
+        else { agency.send_message(mut s.db,s.room,s.recipient,s.mode,s.draft,s.now) }
+    sent(mut s,result,redirect)
+}
+
+priv fn queued_fields(s:State,mut v:ui.View<Msg>) {
+    let current=agency.live_run(s.db,s.room)
+    paragraph(mut v,"guide","These messages run in order after the current task. Steer moves a message into the active run and may restart an in-flight model call.",13.5,MUTE)
+    let shown:u64=0
+    for q in s.db.queue {
+        if q.room!=s.room { continue }
+        if shown>=s.form.limit { button(mut v,"more","Show more",act("more-chats"));break }
+        shown+=1
+        v.col("queued-${q.id}",ui.Box {gap:8.0}) { mut v =>
+            v.row("head",ui.Box {align:.Center,gap:8.0}) { mut v =>
+                badge(mut v,"index","$shown")
+                label(mut v,"agent",agency.compact(agency.name_of(s.db,q.agent),15),14.0,TEXT,ui.FACE_SEMIBOLD)
+                label(mut v,"mode",mode_name(q.mode),12.5,MUTE)
+                v.space()
+                if !q.issue.is_empty() { button(mut v,"retry","Retry",act("retry-queued",q.id)) }
+                else if agency.find_mission(s.db,current) is .Some(m) && s.db.missions[m].status=="active" && s.db.missions[m].agent==q.agent && s.db.missions[m].mode==q.mode {
+                    button(mut v,"steer","Steer now",act("from-queue-$current",q.id))
+                }
+                icon_btn(mut v,"delete","close",act("unqueue",q.id),MUTE,"Remove queued message")
+            }
+            paragraph(mut v,"body",agency.compact(q.text,350),14.0,SUB)
+            if q.files.len()>4 { label(mut v,"total","${q.files.len()} files",12.5,MUTE) }
+            for i in 0..std.num.min<u64>(4,q.files.len()) {
+                label(mut v,"file-$i","${agency.compact(q.files[i].name,36)}  ·  ${agency.file_size(q.files[i].size)}",12.5,MUTE)
+            }
+            if !q.issue.is_empty() { paragraph(mut v,"issue",q.issue,13.0,ROSE) }
+        }
+        rule(mut v,"line-${q.id}")
+    }
+    if shown==0 { paragraph(mut v,"empty","No messages are waiting in this chat.",14.0,SUB) }
+}
+
+priv fn queue_bar(s:State,mut v:ui.View<Msg>,count:u64) {
+    for q in s.db.queue {
+        if q.room!=s.room { continue }
+        let st=hover(mut v,RAIL,8.0,LINE)
+        v.row("queue",ui.Box {max_w:848.0,h:.Fixed(38.0),style:st,align:.Center,gap:9.0,pad:ui.Insets.xy(11.0,0.0)}) { mut v =>
+            icon(mut v,"icon","queue",if q.issue.is_empty() { MUTE } else { AMBER })
+            label(mut v,"count",if q.issue.is_empty() { "$count queued" } else { "Queue paused" },13.0,TEXT,ui.FACE_SEMIBOLD)
+            label(mut v,"preview",agency.compact(q.text,34),13.0,MUTE)
+            v.space()
+            label(mut v,"manage","Manage",12.5,SUB,ui.FACE_MEDIUM)
+            icon(mut v,"more","right")
+        }
+        v.on_click(act("form-queue"))
+        return
+    }
+}
+
+priv fn queue_action(mut s:State,key:str,id:u64) {
+    let .Some(i)=agency.queue_index(s.db,id) else { s.error="This message has already left the queue.";return }
+    if s.db.queue[i].room!=s.room { return }
+    let result=if key=="unqueue" { agency.remove_queued(mut s.db,id) }
+        else if key=="retry-queued" { agency.retry_queued(mut s.db,id) }
+        else { agency.steer_queued(mut s.db,id,agency.number(key.replace("from-queue-","")),s.now) }
+    if !result.error.is_empty() { s.error=result.error.clone();return }
+    s.rt.dirty=true
+    if agency.queued_count(s.db,s.room)==0 { s.form=Form {} }
+}
+
+priv fn composer_action(mut s:State,key:str,id:u64) -> bool {
+    if voice_action(mut s,key) { return true }
+    if key.starts_with("from-queue-") || key=="unqueue" || key=="retry-queued" { queue_action(mut s,key,id);return true }
+    if key.starts_with("posted-") {
+        let i=agency.number(key.replace("posted-",""))
+        for p in s.db.posts {
+            if p.id!=id || p.room!=s.room || i>=p.files.len() { continue }
+            s.pending_file=p.files[i].clone()
+            s.req="read-attachment"
+            s.req_id=id
+            return true
+        }
+        return true
+    }
+    match key {
+        "send" => submit(mut s)
+        "paste-message" | "paste-image" => { s.req=key.clone(); s.pending_room=s.room }
+        "steer" => if id!=0 { submit(mut s,id) }
+        "attached-files" => s.form=Form {page:"attached",id}
+        "file-page" => if s.form.page=="attachments" || s.form.page=="attached" || s.form.page=="sharing" { s.form.section=id }
+        "recipient-page" => if s.form.page=="sharing" { s.form.recipient_page=id }
+        "remove-pick" => {
+            let _=s.picks.try_remove(id)
+            if s.form.page=="attachments" && s.form.section>0 && s.form.section*FILE_PAGE>=s.picks.len() { s.form.section-=1 }
+        }
+        "inline-pick" => show_in_field(mut s,id)
+        "preview-pick" => {
+            if id>=s.picks.len() { return true }
+            let item=s.picks[id]
+            if item.file.mime=="text/plain" {
+                let body=std.text.from_utf8_slice(item.data) ?? ""
+                if body.len()>INLINE_EDIT {
+                    s.form=Form {page:"reader",name:item.file.name.clone(),body:move body,kind:agency.file_size(item.file.size)}
+                } else {
+                    s.form=Form {page:"draft",name:item.file.name.clone(),body:move body,kind:"pick",id}
+                }
+            } else if !item.file.mime.starts_with("image/") {
+                s.req="inspect-pick"
+                s.req_id=id
+            } else {
+                s.pending_file=item.file.clone()
+                s.preview_requests.push(item.file.clone())
+                s.form=Form {page:"picture",name:item.file.name.clone()}
+            }
+        }
+        "browse-more" => s.form.limit+=30
+        "choose-files" | "attach-path" | "browse-path" | "browse-select" | "browse-up" | "show-attachment" => {
+            s.req=key.clone()
+            s.req_id=id
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn composer_request(mut s:State,key:str) -> bool needs {ui.desktop.Host,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if s.read_only { return false }
+    match key {
+        "submit-files" => {
+            if s.room!=s.pending_room { s.error="Return to the original conversation before sending.";return true }
+            let id=s.req_id
+            let result=agency.submit_files(mut s.db,s.rt.home,s.room,s.recipient,s.mode,s.draft,s.picks,id,s.now)
+            sent(mut s,result,id)
+        }
+        "voice-file" | "choose-files" => choose_files(mut s,key=="voice-file")
+        "attach-path" | "browse-path" | "browse-select" | "browse-up" => pick_path(mut s,key)
+        "inspect-pick" => {
+            if s.req_id>=s.picks.len() { return true }
+            let item=s.picks[s.req_id]
+            let report=agency.picked_report(item)
+            if report.is_empty() { s.error="This file has changed or is unavailable. Attach it again.";return true }
+            s.form=Form {page:"reader",name:item.file.name.clone(),kind:report_kind(item.file),body:move report}
+        }
+        "read-attachment" => {
+            let file=s.pending_file
+            if file.mime=="text/plain" {
+                let data=agency.attachment_data(s.rt.home,file)
+                if data.is_empty() { s.error="Could not verify the local attachment.";return true }
+                s.form=Form {page:"reader",name:file.name.clone(),kind:agency.file_size(file.size),body:std.text.from_utf8_slice(data) ?? "",id:s.req_id,flag:true}
+            } else if !file.mime.starts_with("image/") {
+                let report=agency.saved_report(s.rt.home,file,agency.FileQuery {})
+                if report.is_empty() { s.error="Could not verify the local attachment.";return true }
+                s.form=Form {page:"reader",name:file.name.clone(),kind:report_kind(file),body:move report,id:s.req_id,flag:true}
+            } else {
+                s.preview_requests.push(file.clone())
+                s.form=Form {page:"picture",name:file.name.clone(),id:s.req_id}
+            }
+        }
+        "show-attachment" => {
+            let path=agency.attachment_path(s.rt.home,s.pending_file)
+            show_in_folder(mut s,path,false)
+        }
+        _ => return false
+    }
+    true
+}

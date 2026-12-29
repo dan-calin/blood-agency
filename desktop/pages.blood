@@ -1,0 +1,252 @@
+namespace studio
+
+priv fn status_color(key: str) -> u32 {
+    match key {
+        "active" | "running" => 0x83bafe
+        "done" => GREEN
+        "waiting" | "paused" => AMBER
+        "failed" => ROSE
+        _ => MUTE
+    }
+}
+
+priv fn project_of(db: agency.Store, room: u64) -> u64 {
+    if agency.find_room(db,room) is .Some(i) { return db.rooms[i].project }
+    0
+}
+
+priv fn mission_controls(s: State, mut v: ui.View<Msg>, m: agency.Mission, detail: bool) {
+    v.row("controls",ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        if !agency.terminal(m.status) {
+            if m.status=="paused" { button(mut v,"resume","Resume",act("resume",m.id)) }
+            else if m.status=="active" { button(mut v,"pause","Pause",act("pause",m.id)) }
+            else if m.status=="waiting" { button(mut v,"reply","Open Inbox",act("inbox"),true) }
+            button(mut v,"stop","Stop",act("form-stop",m.id))
+        }
+        if detail { button(mut v,"export","Export report",act("export",m.id)) }
+        v.space()
+        if detail {
+            let room=agency.find_room(s.db,m.room) ?? 0
+            if s.db.rooms[room].archived && s.db.rooms[room].direct==0 {
+                button(mut v,"archive","Archived items",act("form-archive"))
+            } else { button(mut v,"chat",if s.db.rooms[room].archived { "Reopen chat" } else { "Conversation" },act("open",m.room)) }
+        }
+        else { button(mut v,"view","View run",act("run",m.id)) }
+    }
+}
+
+priv fn run_detail(s: State, mut v: ui.View<Msg>) {
+    let .Some(i) = agency.find_mission(s.db,s.run) else { let viewport=v.width();board_page(s,mut v,viewport); return }
+    let m = s.db.missions[i]
+    v.row("heading",ui.Box.row(13.0)) { mut v =>
+        label(mut v,"title","Run #${m.id}",22.0,TEXT,ui.FACE_SEMIBOLD)
+        badge(mut v,"state",if m.status=="done" { "Finished" } else { m.status.clone() },if m.status=="done" { SUB } else { status_color(m.status) })
+        v.space()
+        button(mut v,"back","All runs",act("board"))
+    }
+    readable(mut v,"goal",if s.run_titles.lookup(m.id).is_some() { run_title(s,m) } else { m.goal.clone() },15.0,TEXT,act("read-goal",m.id))
+    label(mut v,"meta","${mode_name(m.mode)}  ·  ${agency.call_usage(m)}  ·  Started ${relative_time(s.now,m.started)}",13.0,MUTE)
+    if !agency.terminal(m.status) { label(mut v,"update",run_update(s,m),13.0,SUB) }
+    mission_controls(s,mut v,m,true)
+    if !m.checkout.is_empty() {
+        v.row("repo",ui.Box.row(12.0)) { mut v =>
+            icon(mut v,"icon","code",MUTE)
+            let status=if m.verification.is_empty() { "No checks run" } else { m.verification.clone() }
+            paragraph(mut v,"base","Git copy at ${agency.cut(m.base,10)}   ·   $status",13.5,if status.starts_with("Failed") { AMBER } else { SUB })
+            button(mut v,"open","Show copy",act("checkout",m.id))
+        }
+    }
+    for step in s.db.tasks {
+        if step.mission==m.id && !step.web_result.is_empty() {
+            paragraph(mut v,"test-${step.id}","Browser · Task #${step.id} · ${step.web_result}",13.0,if step.web_result.starts_with("Passed") { GREEN } else { AMBER })
+            if !step.visual_result.is_empty() { paragraph(mut v,"review-${step.id}","Design · ${step.visual_result}",13.0,SUB) }
+        }
+    }
+    if !m.result.is_empty() {
+        rule(mut v,"outcome")
+        v.row("final",ui.Box.row(10.0)) { mut v =>
+            label(mut v,"heading","Outcome",17.0,TEXT,ui.FACE_SEMIBOLD)
+            v.space()
+            button(mut v,"copy","Copy",act("copy-result",m.id))
+        }
+        compact_reply(mut v,"outcome-text",m.result,act("read-outcome",m.id))
+        for f in s.db.artifacts {
+            if agency.find_task(s.db,f.task) is .Some(t) && s.db.tasks[t].mission==m.id {
+                delivery_link(s,mut v,f)
+            }
+        }
+    }
+    rule(mut v,"tasks")
+    label(mut v,"heading-tasks","Assignments",17.0,TEXT,ui.FACE_SEMIBOLD)
+    let total: u64 = 0
+    for t in s.db.tasks {
+        if t.mission!=m.id { continue }
+        total += 1
+        if total>s.limit { button(mut v,"more","More assignments",act("expand")); break }
+        v.col("task-${t.id}",ui.Box { gap: 9.0 }) { mut v =>
+            v.row("owner",ui.Box.row(9.0)) { mut v =>
+                task_button(mut v,"task",t.id)
+                avatar(mut v,"avatar",avatar_for(s.db,t.agent),29.0)
+                label(mut v,"name",agency.compact(agency.name_of(s.db,t.agent),15),14.5,TEXT,ui.FACE_SEMIBOLD)
+                label(mut v,"type",t.kind,13.0,MUTE)
+                v.space()
+                if t.provider>0 { label(mut v,"provider",agency.compact(agency.provider_name(s.db,t.provider),12),13.0,MUTE) }
+                badge(mut v,"status",t.status,status_color(t.status))
+            }
+            if t.parent==0 && s.run_titles.lookup(m.id).is_some() { paragraph(mut v,"prompt",run_title(s,m),13.5,MUTE) }
+            else { readable(mut v,"prompt",t.prompt,13.5,MUTE,act("read-prompt",t.id)) }
+            if !t.result.is_empty() && t.result!=m.result {
+                compact_reply(mut v,"text",t.result,act("read-task",t.id))
+            }
+            for file in s.db.artifacts {
+                if file.task!=t.id { continue }
+                delivery_link(s,mut v,file)
+            }
+            rule(mut v)
+        }
+    }
+}
+
+priv fn inbox_page(s: State, mut v: ui.View<Msg>) {
+    heading(mut v,"Decisions","Questions from every project arrive here. Answer one to unblock that task, or stop the run.","Daily brief","brief")
+    let count: u64 = 0
+    for pass in 0..2u64 {
+        for j in 0..s.db.inbox.len() {
+            let q = s.db.inbox[s.db.inbox.len()-1-j]
+            if q.resolved != (pass == 1) { continue }
+            let .Some(i) = agency.find_task(s.db,q.task) else { continue }
+            let t = s.db.tasks[i]
+            let pid = project_of(s.db,agency.task_room(s.db,t.id))
+            let .Some(p) = agency.find_project(s.db,pid) else { continue }
+            count += 1
+            if count>s.limit { button(mut v,"more","Show older decisions",act("expand")); return }
+            let st = panel(mut v,RAIL,12.0,LINE)
+            v.col("q-${q.id}",ui.Box { gap: 13.0, style: st, pad: ui.Insets.all(17.0) }) { mut v =>
+                v.row("who",ui.Box.row(9.0)) { mut v =>
+                    avatar(mut v,"avatar",avatar_for(s.db,t.agent),30.0)
+                    label(mut v,"name",agency.compact(agency.name_of(s.db,t.agent),14),15.0,TEXT,ui.FACE_SEMIBOLD)
+                    label(mut v,"project",agency.compact(s.db.projects[p].name,17),13.0,MUTE)
+                    v.space()
+                    badge(mut v,"status",if q.resolved { "Resolved" } else { q.kind.clone() },if q.resolved { GREEN } else { AMBER })
+                }
+                paragraph(mut v,"question",q.question,14.5,TEXT)
+                if q.resolved { paragraph(mut v,"answer",q.answer,14.0,MUTE) }
+                v.row("actions",ui.Box.row(10.0)) { mut v =>
+                    if !q.resolved {
+                        button(mut v,"reply",if q.kind=="limit" { "Review limits" } else { "Reply" },act("form-decision",q.id),true)
+                        button(mut v,"stop","Stop run",act("form-stop",t.mission))
+                    }
+                    v.space()
+                    button(mut v,"details","View run",act("run",t.mission))
+                }
+            }
+        }
+    }
+    if count==0 { empty(mut v,"inbox","You’re all caught up","Your agents will call you here when they need a decision.") }
+}
+
+priv fn result_link(mut v: ui.View<Msg>, key: str, category: str, title: str, move msg: Msg) {
+    let st = hover(mut v)
+    v.row(key,ui.Box { style: st, align: .Center, gap: 14.0, pad: ui.Insets.xy(12.0,11.0) }) { mut v =>
+        badge(mut v,"kind",category,SUB)
+        paragraph(mut v,"title",agency.compact(title,135),14.0,TEXT)
+        icon(mut v,"go","right",DIM)
+    }
+    v.on_click(move msg)
+}
+
+priv fn search_page(s: State, mut v: ui.View<Msg>) {
+    v.col("search",ui.Box { h: .Fill, pad: ui.Insets.all(28.0), gap: 14.0 }) { mut v =>
+        input(mut v,"filter","Search tasks, files, projects, chats and agents…",s.filter)
+        let q = agency.lower(s.filter.trim())
+        v.scroll("results",ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+            let hits: u64 = 0
+            if !q.is_empty() {
+                let number=number_query(q)
+                for j in 0..s.db.artifacts.len() {
+                    if hits>s.limit { break }
+                    let f=s.db.artifacts[s.db.artifacts.len()-1-j]
+                    if number!=f.task && !file_matches(f,q) { continue }
+                    let .Some(t)=agency.find_task(s.db,f.task) else { continue }
+                    let task=s.db.tasks[t]
+                    let .Some(i)=agency.find_project(s.db,project_of(s.db,agency.task_room(s.db,f.task))) else { continue }
+                    if s.db.projects[i].archived { continue }
+                    hits+=1
+                    if hits<=s.limit {
+                        let caption="${f.name}  ·  Task #${f.task}  ·  ${agency.name_of(s.db,task.agent)}  ·  ${s.db.projects[i].name}"
+                        result_link(mut v,"file-${f.id}","File",caption,act("locate-file",f.id))
+                    }
+                }
+                for j in 0..s.db.tasks.len() {
+                    if hits>s.limit { break }
+                    let t=s.db.tasks[s.db.tasks.len()-1-j]
+                    if number!=0 {
+                        if t.id!=number && t.mission!=number { continue }
+                    } else if !agency.lower(t.prompt).contains(q) && !agency.lower(s.run_titles.lookup(t.mission) ?? "").contains(q) { continue }
+                    let .Some(m)=agency.find_mission(s.db,t.mission) else { continue }
+                    let .Some(i)=agency.find_project(s.db,project_of(s.db,s.db.missions[m].room)) else { continue }
+                    if s.db.projects[i].archived { continue }
+                    hits+=1
+                    if hits<=s.limit {
+                        let caption="${s.db.projects[i].name}  ·  ${agency.name_of(s.db,t.agent)}  ·  ${task_title(s,s.db.missions[m],t)}"
+                        result_link(mut v,"task-${t.id}","Task #${t.id}",caption,act("locate-task",t.id))
+                    }
+                }
+            }
+            for p in s.db.projects {
+                if p.archived || !agency.lower(p.name).contains(q) { continue }
+                hits += 1
+                if hits <= s.limit { result_link(mut v,"p-${p.id}","Project",p.name,act("visit",p.id)) }
+            }
+            for r in s.db.rooms {
+                if r.archived || !agency.project_open(s.db,r.project) || !agency.lower(r.name).contains(q) { continue }
+                hits += 1
+                if hits<=s.limit {
+                    let p = agency.find_project(s.db,r.project) ?? 0
+                    result_link(mut v,"r-${r.id}","Chat","${s.db.projects[p].name}  /  ${r.name}",act("open",r.id))
+                }
+            }
+            for a in s.db.agents {
+                if !agency.project_open(s.db,a.project) || !agency.lower("${a.name} ${a.role}").contains(q) { continue }
+                hits += 1
+                if hits<=s.limit {
+                    let p = agency.find_project(s.db,a.project) ?? 0
+                    result_link(mut v,"a-${a.id}","Agent","${s.db.projects[p].name}  /  ${a.name}  ·  ${a.role}",act("locate-agent",a.id))
+                }
+            }
+            if !q.is_empty() {
+                for j in 0..s.db.posts.len() {
+                    if hits>s.limit { break }
+                    let post = s.db.posts[s.db.posts.len()-1-j]
+                    if post.mission==0 || !agency.lower(post.body).contains(q) || !agency.project_open(s.db,project_of(s.db,post.room)) { continue }
+                    hits += 1
+                    if hits<=s.limit { result_link(mut v,"m-${post.id}","Message",post.body,act("run",post.mission)) }
+                }
+            }
+            if hits==0 { empty(mut v,"search","No results","Try another word or name.") }
+            if hits>s.limit { button(mut v,"more","Show more results",act("expand")) }
+        }
+    }
+}
+
+priv fn pages(s: State, mut v: ui.View<Msg>, width: f32) {
+    if s.page=="board" { board_page(s,mut v,width);return }
+    if s.page=="search" { search_page(s,mut v); return }
+    let small = width<1000.0
+    v.scroll("page-${s.page}-${s.project}-${s.run}",ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(if small { 22.0 } else { 34.0 }) }) { mut v =>
+        v.col("content",ui.Box { max_w: 885.0, gap: 18.0 }) { mut v =>
+            match s.page {
+                "run" => run_detail(s,mut v)
+                "team" => team_page(s,mut v,small)
+                "memory" => memory_page(s,mut v)
+                "providers" => providers_page(s,mut v,small)
+                "skills" => skills_page(s,mut v)
+                "settings" => settings_page(s,mut v)
+                "inbox" => inbox_page(s,mut v)
+                "brief" => brief_page(s,mut v)
+                _ => ()
+            }
+            gap(mut v,"end",20.0)
+        }
+    }
+}

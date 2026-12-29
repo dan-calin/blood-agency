@@ -1,0 +1,139 @@
+namespace agency
+
+@derive(std.Json)
+pub struct Recipient {
+    pub id:u64
+    pub name:str
+    pub role:str
+    pub provider_id:u64
+    pub provider:str
+    pub destination:str
+    pub model:str
+    pub effort:str
+    pub enabled:bool
+    pub loopback:bool
+    pub first:bool
+}
+
+@derive(std.Json)
+pub struct SharedFile {
+    pub name:str
+    pub bytes:u64
+}
+
+@derive(std.Json)
+pub struct Sharing {
+    pub room:u64
+    pub mode:str=""
+    pub people:Vec<Recipient>=[]
+    pub providers:u64=0
+    pub loopback:u64=0
+    pub files:Vec<SharedFile>=[]
+    pub bytes:u64=0
+    pub max_calls:u64=0
+    pub minutes:u64=0
+    pub parallel:u64=0
+    pub limits:str=""
+    pub repository:bool=false
+    pub browser_checks:bool=false
+    pub visual_reviewer:u64=0
+    pub visual_destination:str=""
+    pub recall:bool=false
+    pub queued:bool=false
+    pub error:str=""
+}
+
+pub fn provider_target(p:Provider) -> str {
+    if p.kind=="codex" || p.kind=="claude" { return if p.kind=="codex" { "Codex CLI" } else { "Claude CLI" } }
+    let host=host_for(p.endpoint)
+    if host.is_empty() { "No endpoint" } else { host }
+}
+
+priv fn recipient(db:Store,a:Agent,first:bool,dev:u64) -> Recipient {
+    let p=db.providers[find_provider(db,a.provider) ?? 0]
+    let choice=inference(db.settings,p,a,dev)
+    Recipient {id:a.id,name:a.name.clone(),role:a.role.clone(),provider_id:p.id,provider:p.name.clone(),
+        destination:provider_target(p),model:choice.model.clone(),effort:choice.effort.clone(),enabled:p.enabled && a.active,
+        loopback:endpoint_ok(p.endpoint,true),first}
+}
+
+// This is an upper bound, not a promise that every specialist gets a turn.
+// Never put prompts, URLs with paths, credentials or local paths in the receipt.
+pub fn sharing(db:Store,room:u64,requested:u64,mode:str,picks:Vec<Picked>=[],body:str="") -> Sharing {
+    let result=Sharing {room}
+    let .Some(r)=find_room(db,room) else { result.error="Choose a conversation.";return result }
+    let .Some(p)=find_project(db,db.rooms[r].project) else { result.error="Choose a project.";return result }
+    let project=db.projects[p]
+    if db.rooms[r].archived || project.archived { result.error="Open an active conversation.";return result }
+    let first=if db.rooms[r].direct!=0 { db.rooms[r].direct } else if requested!=0 { requested } else { project.lead }
+    if requested!=0 && first!=requested || !belongs(db,first,project.id) { result.error="Check the selected recipient.";return result }
+    let .Some(a)=find_agent(db,first) else { result.error="Choose an agent.";return result }
+    let solo=mode=="direct" || db.rooms[r].direct!=0 || first!=project.lead
+    let c=db.settings
+    let developer=if solo { 0u64 } else { project.developer }
+    result.mode=if solo { "direct" } else { mode.clone() }
+    result.max_calls=model_limit(c,result.mode)
+    result.minutes=run_minutes(c,result.mode)
+    result.limits=mode_limits(c,result.mode)
+    result.parallel=if solo { 1 } else { c.parallel }
+    result.recall=!solo && c.recall
+    result.repository=!solo && !project.repository.is_empty()
+    result.browser_checks=project.web_checks
+    if !solo { result.visual_reviewer=visual_reviewer(db,project.id) }
+    result.queued=live_run(db,room)!=0
+    result.people.push(recipient(db,db.agents[a],true,developer))
+    if !solo && (c.delegation || c.questions) {
+        for person in db.agents {
+            if person.project!=project.id || !person.active || person.id==first { continue }
+            result.people.push(recipient(db,person,false,developer))
+        }
+    }
+    let routes:Set<u64>=[]
+    for person in result.people {
+        if routes.insert(person.provider_id) && person.loopback { result.loopback+=1 }
+    }
+    if result.visual_reviewer!=0 && find_agent(db,result.visual_reviewer) is .Some(reviewer) {
+        result.visual_destination=visual_destination(db,result.visual_reviewer)
+        let id=db.agents[reviewer].provider
+        if routes.insert(id) && find_provider(db,id) is .Some(provider) && endpoint_ok(db.providers[provider].endpoint,true) {
+            result.loopback+=1
+        }
+    }
+    result.providers=routes.len()
+    for item in picks {
+        let bytes=source_bytes(item.file)
+        result.files.push(SharedFile {name:item.file.name.clone(),bytes})
+        result.bytes+=bytes
+    }
+    if long_message(body) {
+        result.files.push(SharedFile {name:"Message.txt",bytes:body.len()})
+        result.bytes+=body.len()
+    }
+    move result
+}
+
+test "sharing preview mirrors team, question-only, mixed and direct routing without source paths" {
+    let db=agency_store()
+    db.agents[1].provider=3
+    db.agents[2].active=false
+    let files:Vec<Picked>=[Picked {file:Attachment {name:"design.txt",size:200,source_size:500},source:"SECRET_PATH"}]
+    let team=sharing(db,101,0,"persistent",files,"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\n")
+    assert team.people.len()==4 && team.people[0].first && team.providers==2 && team.loopback==1
+    assert team.max_calls==0 && team.minutes==0 && team.files.len()==2 && team.files[1].name=="Message.txt"
+    assert team.bytes>500 && !std.json.encode(team).contains("SECRET_PATH")
+    let solo=sharing(db,101,104,"team")
+    assert solo.max_calls==5 && solo.people.len()==1 && solo.mode=="direct" && solo.loopback==1
+    db.settings.delegation=false
+    assert sharing(db,101,0,"team").people.len()==4
+    db.settings.questions=false
+    assert sharing(db,101,0,"team").people.len()==1
+    assert visual_policy(mut db,100,104,true).error.is_empty()
+    let visual=sharing(db,101,0,"team")
+    assert visual.people.len()==1 && visual.providers==2 && visual.loopback==1
+    assert visual.visual_reviewer==104 && visual.visual_destination.contains("Theo")
+    assert sharing(db,101,0,"direct").visual_destination.is_empty()
+    let dm=room_create(mut db,100,104,"Chat")
+    assert sharing(db,dm.id,0,"persistent").people[0].id==104
+    assert !sharing(db,dm.id,102,"team").error.is_empty()
+    assert db.missions.is_empty() && db.posts.is_empty()
+}

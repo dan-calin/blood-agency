@@ -1,0 +1,60 @@
+namespace agency
+
+test "the repository grant is specific to a project, developer, runner and non-direct run" {
+    let db=agency_store()
+    let root=if std.os.target() is .Windows { "C:\\repo" } else { "/tmp/repo" }
+    assert attach_repo(mut db,100,root,104,"git").error.is_empty()
+    let _=begin_fixture(mut db)
+    let run=db.missions[0].clone()
+    assert can_use_repo(db,run,104)
+    assert !can_use_repo(db,run,102)
+    let _=start(mut db,101,104,"direct","Stay private",1300)
+    assert !can_use_repo(db,db.missions[1],104)
+    db.agents[1].active=false
+    assert !can_use_repo(db,run,104)
+    db.agents[1].active=true
+    assert attach_repo(mut db,100,root,104,"node").error.is_empty()
+    assert !can_use_repo(db,run,104)
+    assert attach_repo(mut db,100,"",0,"git").error.is_empty()
+    assert !can_use_repo(db,run,104)
+}
+
+test "invalid changes cannot write arbitrary paths, repeat targets or mix secrets with drafts" {
+    for bad in ["../note.md","C:\\files\\copy","src/../name",".git/config","internal/.env","node_modules/file","NUL.txt","access.key","data.db","-flags"] {
+        assert !repo_file(bad)
+    }
+    assert repo_file("src/main.blood")
+    let repeated=Reply { action:"change",files:[FileDraft { name:"Readme.md",body:"v1" },FileDraft { name:"README.md",body:"v2" }] }
+    assert !validate_edit(repeated).is_empty()
+    assert !validate_edit(Reply { action:"change",files:[FileDraft { name:"data.json",body:"{unfinished" }] }).is_empty()
+    assert !validate_edit(Reply { action:"change",files:[FileDraft { name:"note.md",body:"password=example" }] }).is_empty()
+}
+
+test "copy preflight leaves both files intact when a later target contains credential-like text" {
+    provide { std.sys.Host } {
+        let temp=std.r#test.TempDir.with_prefix("agency-edit")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root=temp.path()
+        let path=std.path.join(root,"note.txt")
+        let hidden=std.path.join(root,"config.txt")
+        std.sys.write_text(path,"old")?
+        std.sys.write_text(hidden,"password=example")?
+        let task=Task { id:2,mission:1,agent:104,kind:"change",prompt:"test", changes:[
+            FileDraft { name:"note.txt",body:"new" },FileDraft { name:"config.txt",body:"changed" }
+        ] }
+        assert !copy_write(root,task).is_empty()
+        assert std.sys.Fs.read_text(path)?=="old"
+        assert std.sys.Fs.read_text(hidden)?=="password=example"
+        let returned:Vec<str>=[]
+        assert !copy_read(root,["config.txt","missing.txt","note.txt"],"config.txt\nnote.txt",mut returned).contains("password=")
+        assert returned.len()==1 && returned[0]=="note.txt"
+    }
+}
+
+test "a cut off structured reply waits for clarification without creating a file" {
+    let db=agency_store()
+    let root=begin_fixture(mut db)
+    receive(mut db,root,1,parse_reply(r#"{"action":"done","text":"Partial","files":["#),1020)
+    assert db.missions[0].status=="waiting"
+    assert pending(db)==1 && db.artifacts.is_empty()
+}

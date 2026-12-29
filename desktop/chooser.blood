@@ -1,0 +1,103 @@
+namespace studio
+
+// Blood's desktop picker has a Windows implementation. The Linux picker
+// below uses the same native controls as the workspace, including on Wayland.
+priv struct FileChoice {
+    name:str
+    folder:bool
+}
+
+priv fn audio_path(path:str) -> bool {
+    let lower=agency.lower(path)
+    lower.ends_with(".wav") || lower.ends_with(".flac") || lower.ends_with(".mp3")
+}
+
+priv fn accept_audio(mut s:State,path:str) {
+    if !audio_path(path) { s.error="Choose a WAV, MP3 or FLAC file.";return }
+    s.form=Form {}
+    start_voice(mut s,path)
+}
+
+priv fn browse(mut s:State,path:str,kind:str) needs {std.sys.Fs} {
+    let absolute=std.path.resolve(path) ?? ""
+    let .Ok(entries)=try std.sys.Fs.list(absolute) else { s.error="Could not open this folder.";return }
+    let choices:Vec<FileChoice>=[]
+    for pass in 0..2u64 {
+        for e in entries {
+            if e.name.starts_with(".") || e.name.contains("\n") { continue }
+            if pass==0 && e.kind is .Dir { choices.push(FileChoice {name:e.name.clone(),folder:true}) }
+            if pass==1 && e.kind is .File && (kind!="voice" || audio_path(e.name)) {
+                choices.push(FileChoice {name:e.name.clone(),folder:false})
+            }
+        }
+    }
+    s.local_files=move choices
+    s.form=Form {page:"browse",kind:kind.clone(),name:absolute.clone(),endpoint:absolute.clone(),limit:30}
+}
+
+priv fn browse_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    v.row("location",ui.Box {align:.Center,gap:8.0}) { mut v =>
+        button(mut v,"up","Up",act("browse-up"))
+        input(mut v,"endpoint","Local file or directory",f.endpoint)
+        v.on_key(.Enter,ui.Mods {},act("browse-path"))
+        button(mut v,"go","Open",act("browse-path"),true)
+    }
+    input(mut v,"summary","Filter this folder",f.summary)
+    let query=agency.lower(f.summary)
+    let total:u64=0
+    v.col("items",ui.Box {gap:2.0}) { mut v =>
+        for i in 0..s.local_files.len() {
+            let entry=s.local_files[i]
+            if !query.is_empty() && !agency.lower(entry.name).contains(query) { continue }
+            if total>=f.limit { button(mut v,"more","Show more",act("browse-more"));break }
+            let bg=hover(mut v)
+            v.row("item-$i",ui.Box {align:.Center,gap:10.0,h:.Fixed(34.0),pad:ui.Insets.xy(7.0,0.0),style:bg}) { mut v =>
+                icon(mut v,"file",if entry.folder { "group" } else { "document" },if entry.folder { ROSE } else { MUTE })
+                label(mut v,"name",agency.compact(entry.name,49),13.5,SUB)
+                v.space()
+                if entry.folder { icon(mut v,"next","right") }
+            }
+            v.on_click(act("browse-select",i))
+            total+=1
+        }
+    }
+    if total==0 { paragraph(mut v,"empty","No matching files. You can also enter a complete path above.",13.5,MUTE) }
+}
+
+priv fn choose_files(mut s:State,voice:bool) needs {ui.desktop.Host,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if std.os.target() is .Linux {
+        let home=std.sys.Env.var("HOME") ?? "/"
+        browse(mut s,home,if voice { "voice" } else { "files" })
+        return
+    }
+    let options=ui.desktop.OpenFileOptions {title:.Some(if voice { "Transcribe local audio" } else { "Attach files" }),allows_multiple:!voice}
+    if voice { options.allowed_extensions=["wav","mp3","flac"] }
+    let .Ok(paths)=try ui.desktop.open_files(options) else {
+        s.error="Could not open the system file picker. Try a local file path."
+        return
+    }
+    let .Some(files)=move paths else { return }
+    if files.is_empty() { return }
+    if voice { accept_audio(mut s,files[0]);return }
+    for path in files { add_path(mut s,path) }
+    if s.error.is_empty() { s.form=Form {} }
+}
+
+priv fn pick_path(mut s:State,req:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let f=s.form
+    let path=f.endpoint.trim()
+    if req=="browse-select" {
+        if s.req_id>=s.local_files.len() { return }
+        path=std.path.join(f.name,s.local_files[s.req_id].name)
+    }
+    if req=="browse-up" { path=std.path.parent(f.name) ?? "/" }
+    if path.len()>=2 && path.starts_with("\"") && path.ends_with("\"") { path=path[1..path.len()-1].clone() }
+    if path.is_empty() { s.error="Choose a file or enter its full path.";return }
+    let .Ok(info)=try std.sys.Fs.stat(path) else { s.error="File or folder not found.";return }
+    if info.kind is .Dir { let kind=f.kind.clone(); browse(mut s,path,kind);return }
+    if !(info.kind is .File) { s.error="Choose a regular file.";return }
+    if f.kind=="voice" { accept_audio(mut s,path);return }
+    add_path(mut s,path)
+    if s.error.is_empty() { s.form=Form {} }
+}

@@ -1,0 +1,70 @@
+namespace studio
+
+priv fn sharing_link(s:State,mut v:ui.View<Msg>,files:bool) {
+    let r=agency.sharing(s.db,s.room,s.recipient,s.mode)
+    let count=s.picks.len()+(if agency.long_message(s.draft) { 1u64 } else { 0 })
+    let mixed=r.providers>1
+    let label=if files { "${agency.count_label(count,"file")}  ·  ${agency.count_label(r.providers,"provider")}  ·  Review sharing" }
+        else if mixed { "${r.providers} providers" } else { "Recipients" }
+    draft_link(mut v,"sharing","team",label,if mixed { AMBER } else if files { LINK } else { MUTE },act("form-sharing"),
+        "Review possible recipients, providers, files and limits before sending")
+}
+
+priv fn sharing_fields(s:State,mut v:ui.View<Msg>) {
+    let r=agency.sharing(s.db,s.room,s.recipient,s.mode,s.picks,s.draft)
+    if !r.error.is_empty() { paragraph(mut v,"error",r.error,14.0,ROSE);return }
+    v.row("limits",ui.Box.row(7.0)) { mut v =>
+        badge(mut v,"mode",mode_name(r.mode),TEXT)
+        badge(mut v,"budget",r.limits,if r.max_calls==0 { AMBER } else { SUB })
+        badge(mut v,"people",agency.count_label(r.providers,"provider"),if r.providers>1 { AMBER } else { SUB })
+        badge(mut v,"files",agency.count_label(r.files.len(),"file"),SUB)
+    }
+    let first=agency.compact(r.people[0].name,23)
+    let explain=if r.people.len()>1 { "$first receives your message first. A task or question can share it and its files with anyone below." }
+        else { "Only $first can receive this request with the current settings." }
+    paragraph(mut v,"scope",explain,14.0,TEXT)
+    if r.loopback>0 && r.loopback<r.providers { paragraph(mut v,"mixed","This team mixes local and other connections. Your data could leave this device.",13.5,AMBER) }
+    if r.visual_reviewer!=0 { paragraph(mut v,"screens","Web apps may also send desktop and phone screenshots to ${r.visual_destination}.",13.5,AMBER) }
+    if r.queued {
+        paragraph(mut v,"waiting","These limits apply to a new message. Queued work uses settings at start. Steer uses the current run’s remaining budget.",13.0,AMBER)
+    }
+    let recipients=std.num.min<u64>(s.form.recipient_page,(r.people.len()-1)/FILE_PAGE)
+    file_pages(mut v,recipients,r.people.len(),true)
+    let start=recipients*FILE_PAGE
+    for i in start..std.num.min<u64>(r.people.len(),start+FILE_PAGE) {
+        let person=r.people[i]
+        let name=agency.compact(person.name,18)
+        let model=agent_model_label(person.model,person.effort)
+        let detail=if person.provider==person.destination || person.destination=="${person.provider} CLI" { person.destination.clone() } else { "${person.provider} · ${person.destination}" }
+        v.row("agent-${person.id}",ui.Box.row(10.0)) { mut v =>
+            avatar(mut v,"who",avatar_for(s.db,person.id),34.0)
+            v.col("person",ui.Box {gap:3.0}) { mut v =>
+                v.row("identity",ui.Box.row(7.0)) { mut v =>
+                    label(mut v,"name",name,14.0,TEXT,ui.FACE_SEMIBOLD)
+                    label(mut v,"role",agency.compact(person.role,25),12.5,MUTE)
+                    v.space()
+                    badge(mut v,"scope",if !person.enabled { "Disabled" } else if person.first { "First" } else { "Possible" },
+                        if !person.enabled { AMBER } else if person.first { GREEN } else { SUB })
+                }
+                paragraph(mut v,"model","$detail · $model",13.0,SUB)
+            }
+        }
+    }
+    rule(mut v,"notes")
+    if !r.files.is_empty() {
+        label(mut v,"files","${agency.count_label(r.files.len(),"file")}  ·  ${agency.file_size(r.bytes)}",14.5,TEXT,ui.FACE_SEMIBOLD)
+        v.col("list",ui.Box {gap:5.0}) { mut v =>
+            let page=std.num.min<u64>(s.form.section,(r.files.len()-1)/FILE_PAGE)
+            file_pages(mut v,page,r.files.len())
+            let offset=page*FILE_PAGE
+            for i in offset..std.num.min<u64>(r.files.len(),offset+FILE_PAGE) {
+                let file=r.files[i]
+                paragraph(mut v,"file-$i","${file.name}  ·  ${agency.file_size(file.bytes)}",13.0,SUB)
+            }
+        }
+    }
+    let context="Recent messages and file references from this chat can be included."
+    if r.recall { context.push(" Agents may recall approved project memory.") }
+    if r.repository { context.push(" The developer may receive source text from the Git copy.") }
+    paragraph(mut v,"context",context,13.0,MUTE)
+}

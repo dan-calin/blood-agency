@@ -1,0 +1,320 @@
+namespace agency
+
+// The transport receives a prompt on stdin. No user text is interpreted by a shell.
+pub struct Launch {
+    pub command: std.sys.Command = std.sys.command("")
+    pub input: str = ""
+    pub kind: str = ""
+    pub error: str = ""
+    pub resume: str = ""
+    pub web_task: u64 = 0
+    pub idle_ms: u64 = 0
+}
+
+pub fn locate(program: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let variable = match program {
+        "git" => "BLOOD_AGENCY_GIT"
+        "node" => "BLOOD_AGENCY_NODE"
+        "blood" => "BLOOD_AGENCY_BLOOD"
+        "codex" => "BLOOD_AGENCY_CODEX"
+        "claude" => "BLOOD_AGENCY_CLAUDE"
+        _ => ""
+    }
+    if !variable.is_empty() {
+        let path = std.sys.Env.var(variable) ?? ""
+        if !path.is_empty() {
+            if std.path.is_abs_in(std.path.host_flavor(), path) && (std.sys.Fs.exists(path) ?? false) { return move path }
+            return ""
+        }
+    }
+    if program == "blood-browser" {
+        let override = std.sys.Env.var("BLOOD_BROWSER") ?? ""
+        if !override.is_empty() && (std.sys.Fs.exists(override) ?? false) { return move override }
+        if std.os.argv0_bytes() is .Some(arg) {
+            let executable = arg.to_str() ?? ""
+            let dir = std.path.parent_in(std.path.host_flavor(), executable) ?? ""
+            let file = if std.os.target() is .Windows { "blood-browser.exe" } else { "blood-browser" }
+            if !dir.is_empty() {
+                let sibling = std.path.join(dir, file)
+                if std.sys.Fs.exists(sibling) ?? false { return std.path.resolve(sibling) ?? sibling.clone() }
+            }
+        }
+    }
+    if std.sys.which(program, .BinaryOnly) is .Some(path) { return path.clone() }
+    if std.os.target() is .Windows {
+        let home = std.sys.Env.var("USERPROFILE") ?? ""
+        let app = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        let exe = match program {
+            "git" => std.path.join(std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files", "Git/cmd/git.exe")
+            "node" => std.path.join(std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files", "nodejs/node.exe")
+            "blood" => std.path.join(app, "Programs/Blood/bin/blood.exe")
+            "codex" => std.path.join(app, "Programs/OpenAI/Codex/bin/codex.exe")
+            "claude" => std.path.join(home, ".local/bin/claude.exe")
+            "blood-browser" => std.path.join(app, "Programs/Blood Browser/blood-browser.exe")
+            "curl" => std.path.join(std.sys.Env.var("SystemRoot") ?? "C:\\Windows", "System32/curl.exe")
+            _ => ""
+        }
+        if !exe.is_empty() && (std.sys.Fs.exists(exe) ?? false) { return move exe }
+    }
+    ""
+}
+
+priv fn blocked(reason: str) -> Launch { Launch { error: reason.clone() } }
+
+priv fn command(program: str, cwd: str, move args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    cmd.args = move args
+    cmd.timeout_ns = seconds * 1000000000
+    move cmd
+}
+
+priv fn cli_request(p: Provider, prompt: str, cwd: str, images:Vec<ImagePart>, effort:str) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let path = locate(p.kind)
+    if path.is_empty() { return blocked("${p.name} CLI not found. Install it on PATH or choose a different provider.") }
+    let codex = p.kind == "codex"
+    let args: Vec<str> = if codex {
+        ["exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--sandbox", "read-only",
+         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps", "--disable", "plugins",
+         "--disable", "multi_agent", "-c", "web_search=\"disabled\"", "-c", "project_doc_max_bytes=0"]
+    } else {
+        ["--print", "--tools", "", "--strict-mcp-config", "--permission-mode", "dontAsk",
+         "--setting-sources", "", "--settings", r#"{"disableAllHooks":true}"#, "--disable-slash-commands",
+         "--no-session-persistence", "--output-format", if images.is_empty() { "text" } else { "stream-json" }]
+    }
+    if !p.model.is_empty() {
+        if p.model.starts_with("-") { return blocked("The model name cannot start with a dash.") }
+        args.push("--model")
+        args.push(p.model.clone())
+    }
+    if !effort.is_empty() {
+        if codex {
+            args.push("-c")
+            args.push("model_reasoning_effort=${std.json.encode(effort)}")
+        } else { args.push("--effort"); args.push(effort.clone()) }
+    }
+    if codex {
+        for img in images { args.push("--image"); args.push(img.path.clone()) }
+        // --image accepts multiple paths. End its list before the stdin marker.
+        args.push("--color")
+        args.push("never")
+        args.push("-")
+    } else if !images.is_empty() {
+        args.push("--input-format")
+        args.push("stream-json")
+        args.push("--verbose")
+        return Launch {command:command(path,cwd,move args,240),input:claude_input(prompt,images),kind:"claude-media"}
+    }
+    Launch { command: command(path, cwd, move args, 240), input: prompt.clone(), kind: p.kind.clone() }
+}
+
+@derive(std.Json)
+priv struct Message {
+    role: str
+    content: str
+}
+@derive(std.Json)
+priv struct Completion {
+    model: str
+    @std.Json(omit_empty) reasoning_effort: str = ""
+    messages: Vec<Message>
+    stream: bool = false
+}
+
+priv fn quote_config(s: str) -> str {
+    // curl config and the JSON wire format use the same escapes for backslash,
+    // quotes, tab, LF and CR. Never put a credential in argv.
+    let raw = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    "\"$raw\""
+}
+
+priv fn post_request(url: str, token: str, body: str, cwd: str, kind: str, idle:bool=false) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let path = locate("curl")
+    if path.is_empty() { return blocked("Install curl to use this connection.") }
+    let config = "url = ${quote_config(url)}\nheader = \"Content-Type: application/json\"\n"
+    if !token.is_empty() {
+        for i in 0..token.len() {
+            if token.byte(i) <= 32 || token.byte(i) >= 127 { return blocked("The credential contains an unsupported character.") }
+        }
+        let header = "Authorization: Bearer $token"
+        config.push("header = ${quote_config(header)}\n")
+    }
+    config.push("data-binary = ${quote_config(body)}\n")
+    let limit: u64 = if kind == "webhook" { 10 } else { 230 }
+    let args: Vec<str> = ["-q", "--globoff", "--silent", "--show-error", "--fail", "--no-location", "--proto", "=http,https",
+        "--no-buffer", "--connect-timeout", "8", "--max-filesize", "2097152"]
+    if !idle { args.push("--max-time");args.push("$limit") }
+    // A proxy inherited from the environment must not receive a local prompt.
+    if endpoint_ok(url,true) { args.push("--noproxy");args.push("*") }
+    args.push("--config")
+    args.push("-")
+    Launch { command: command(path, cwd, move args, limit + 5), input: move config, kind: kind.clone() }
+}
+
+pub fn provider_request(p: Provider, prompt: str, cwd: str, images:Vec<ImagePart>=[],effort:str="",idle:bool=false,instructions:str="") -> Launch needs { std.sys.Env, std.sys.Fs } {
+    if !p.enabled { return blocked("This connection is disabled.") }
+    let issue=model_issue(p.kind,p.model,effort)
+    if !issue.is_empty() { return blocked(issue) }
+    if p.kind == "codex" || p.kind == "claude" { return cli_request(p, prompt, cwd,images,effort) }
+    if p.kind != "local" && p.kind != "custom" { return blocked("Unsupported connection type.") }
+    if !endpoint_ok(p.endpoint, p.kind == "local") || p.model.is_empty() {
+        return blocked("Check the endpoint and model under Providers.")
+    }
+    let token = ""
+    if !p.key_env.is_empty() {
+        if !valid_env(p.key_env) { return blocked("Invalid credential variable name.") }
+        token = std.sys.Env.var(p.key_env) ?? ""
+        if token.is_empty() { return blocked("Set ${p.key_env} before launching Blood Agency.") }
+    }
+    if !images.is_empty() { return post_request(p.endpoint,token,vision_payload(p.model,prompt,images,effort),cwd,"completion",idle) }
+    let messages:Vec<Message>=[]
+    if !instructions.is_empty() { messages.push(Message {role:"system",content:instructions.clone()}) }
+    messages.push(Message {role:"user",content:prompt.clone()})
+    let payload = Completion { model: p.model.clone(), reasoning_effort:effort.clone(), messages:move messages }
+    post_request(p.endpoint, token, std.json.encode(payload), cwd, "completion",idle)
+}
+
+pub fn connection_test(p: Provider, home: str) -> Launch needs { std.sys.Env,std.sys.Fs } {
+    let cwd=std.path.join(home,"connection-test")
+    if (try std.sys.Fs.make_dir_all(cwd)).is_err() { return blocked("Cannot create the connection-test folder.") }
+    provider_request(p,"Connectivity test only. Reply with exactly AGENCY_OK. Do not use tools or inspect files.",cwd)
+}
+
+pub fn webhook_request(id: u64, cwd: str) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let url = std.sys.Env.var("BLOOD_AGENCY_WEBHOOK") ?? ""
+    if host_for(url).is_empty() || !url.starts_with("https://") {
+        return blocked("Set BLOOD_AGENCY_WEBHOOK to an HTTPS URL.")
+    }
+    let body = "{\"event\":\"decision.required\",\"id\":$id,\"content\":\"Blood Agency needs your input. Open Inbox item #$id.\"}"
+    post_request(url, "", body, cwd, "webhook")
+}
+
+pub fn alert_receipt(output:str) -> str {
+    if output.contains("AGENCY_ALERT_SHOWN") { return "Windows reported showing the Blood Agency test alert." }
+    "Desktop alert requested. The operating system controls its visibility."
+}
+
+pub fn notification(cwd: str, test_only: bool = false) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let kind=if test_only { "test-alert" } else { "notification" }
+    let message=if test_only { "Test notification. No decision is needed." } else { "A teammate needs your decision. Open Inbox." }
+    if std.os.target() is .Windows {
+        let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let path = std.path.join(system, "System32/WindowsPowerShell/v1.0/powershell.exe")
+        // Constant code and generic text only. No project data, model text or secrets.
+        let script = r#"Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $n=New-Object System.Windows.Forms.NotifyIcon; $n.Icon=[System.Drawing.SystemIcons]::Information; $script:shown=$false; $n.add_BalloonTipShown({$script:shown=$true}); try { $n.Visible=$true; [System.Windows.Forms.Application]::DoEvents(); $n.ShowBalloonTip(6000,'Blood Agency','__FIXED_MESSAGE__',[System.Windows.Forms.ToolTipIcon]::Info); $clock=[Diagnostics.Stopwatch]::StartNew(); while($clock.ElapsedMilliseconds -lt 7000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }; if($script:shown){Write-Output 'AGENCY_ALERT_SHOWN'} } finally { $n.Dispose() }"#.replace("__FIXED_MESSAGE__",message)
+        return Launch { command: command(path, cwd, ["-NoProfile","-NonInteractive","-WindowStyle","Hidden","-Command",script], 14), kind: move kind }
+    }
+    let path = locate("notify-send")
+    if path.is_empty() { return blocked("Install notify-send or use the Inbox.") }
+    Launch { command: command(path, cwd, ["Blood Agency", move message], 12), kind: move kind }
+}
+
+pub fn request_for(db: Store, task: Task, cwd: str,home:str="") -> Launch needs { std.sys.Env, std.sys.Fs } {
+    if task.kind=="visual" { return visual_request(db,task,home,cwd) }
+    if task.kind == "browser" {
+        let .Some(a) = find_agent(db, task.agent) else { return blocked("Browser owner not found.") }
+        if !allowed_page(db.settings, db.agents[a], task.prompt) { return blocked("Access to this page was revoked.") }
+        let curl = locate("curl")
+        if curl.is_empty() || locate("blood-browser").is_empty() { return blocked("Blood Browser and curl are required for web research.") }
+        // One HTTPS GET, no client cookies, no redirects, bounded bytes. Render separately without scripts or remote assets.
+        let args: Vec<str> = ["-q","--globoff","--silent","--show-error","--fail","--no-location","--proto","=https",
+            "--connect-timeout","8","--max-time","25","--max-filesize","2097152","--url",task.prompt.clone()]
+        return Launch { command: command(curl, cwd, move args, 30), kind: "page" }
+    }
+    let .Some(i) = find_provider(db, task.provider) else { return blocked("Provider not found.") }
+    let connection=db.providers[i].clone()
+    if !task.model.is_empty() { connection.model=task.model.clone() }
+    task_request(db,task,connection,cwd,home)
+}
+
+pub fn browser_render(raw: str, cwd: str) -> Launch needs { std.sys.Env, std.sys.Fs } {
+    let path = locate("blood-browser")
+    if path.is_empty() || raw.contains("\u{0}") { return blocked("Blood Browser is missing or the page is not text.") }
+    let body = if (try raw.find("<body")) is .Ok(pos) { tail_text(raw, raw.len() - pos) } else { raw.clone() }
+    let html = cut(body, if std.os.target() is .Windows { 14400 } else { 96000 })
+    let args: Vec<str> = ["markdown","--no-js","--block","image,font,style,script,media",
+        "--proxy","http://127.0.0.1:1","--timeout-ms","15000","--html",move html]
+    Launch { command: command(path, cwd, move args, 18), kind: "browser" }
+}
+
+// Some compatible local servers omit finish_reason altogether. When a provider
+// does report an interruption, even syntactically valid content is not a result.
+priv fn completion_issue(raw: str) -> str {
+    let .Ok(choices) = try std.json.Cursor.new(raw).field("choices") else { return "" }
+    let .Ok(choice) = try choices.index(0) else { return "" }
+    let .Ok(field) = try choice.field("finish_reason") else { return "" }
+    let reason = field.as_str() ?? ""
+    match reason {
+        "stop" | "end_turn" | "eos" => ""
+        "length" | "max_tokens" => "The provider reached its response length limit. Request a shorter answer or raise the model's output limit before retrying."
+        "content_filter" => "The provider filtered this response. Review the request before retrying or stop the run."
+        "tool_calls" | "function_call" => "The provider requested its own tools. Choose a model that can return text without tool calls."
+        _ => "The provider did not confirm a complete response. Review the model settings before retrying."
+    }
+}
+
+pub fn provider_text(kind: str, raw: str) -> str {
+    if kind=="claude-media" { return claude_result(raw) }
+    if kind == "completion" {
+        if !completion_issue(raw).is_empty() { return "" }
+        return completion_content(raw) ?? ""
+    }
+    raw.trim()
+}
+
+pub fn failure_message(kind: str, stderr: str, code: u64) -> str {
+    if kind == "page" {
+        if code == 6 { return "The browser could not resolve the host. Check the domain or DNS, then retry." }
+        if code == 22 { return "The site rejected this page request. Provide another public URL or paste a source excerpt." }
+        if code == 28 { return "The page took too long to respond. Try another source or retry." }
+        if code == 60 { return "Could not verify the website certificate. Check the address or use another source." }
+        if code == 63 { return "This page exceeds the 2 MiB limit. Provide a smaller source or a relevant excerpt." }
+        return "Unable to fetch this page (curl $code). Check the address or supply an excerpt."
+    }
+    if kind == "browser" { return "Blood Browser could not read this page. Check the browser installation or supply an excerpt." }
+    let details = lower(stderr)
+    if details.contains("unauthorized") || details.contains("login") || details.contains("log in") || details.contains("401") || details.contains("authentication") {
+        return "$kind needs authentication. Sign in with the original provider, then retry."
+    }
+    if details.contains("429") || details.contains("limit") || details.contains("quota") {
+        return "$kind reported a usage limit. Check your quota before retrying."
+    }
+    if kind == "completion" && (code == 7 || code == 6) { return "Can't reach this endpoint. Check the local server or URL in Providers." }
+    if kind=="completion" && code==22 {
+        return "The endpoint rejected this request. Check the model, input size and access. Images require a vision model."
+    }
+    "$kind exited with code $code. Check the selected model, CLI version and provider access."
+}
+
+test "provider output parsing keeps API responses separate from CLI text" {
+    assert provider_text("completion", r#"{"choices":[{"message":{"content":"hello"}}]}"#) == "hello"
+    assert provider_text("completion", "not json").is_empty()
+    assert provider_text("codex", " hello\n") == "hello"
+    assert !endpoint_ok("http://host/v1", false)
+    assert endpoint_ok("http://127.0.0.1:1234/v1/chat/completions", true)
+    assert !endpoint_ok("https://attacker.example/v1", true)
+    assert !endpoint_ok("https://example.org/?key=value", false)
+}
+
+test "incomplete provider envelopes cannot supply deliveries, role drafts or successful probes" {
+    let sample=r#"{"choices":[{"finish_reason":"length","message":{"content":"AGENCY_OK"}}]}"#
+    assert provider_text("completion",sample).is_empty()
+    assert role_result("completion",sample).error.contains("length")
+    for reason in ["content_filter","tool_calls","function_call","max_tokens","unrecognized"] {
+        assert provider_text("completion",sample.replace("length",reason)).is_empty()
+    }
+    assert provider_text("completion",sample.replace("length","stop"))=="AGENCY_OK"
+    assert provider_text("completion",r#"{"choices":[{"finish_reason":null,"message":{"content":"partial"}}]}"#).is_empty()
+}
+
+test "connection secrets and untrusted prompt text never become process arguments" {
+    let raw = "A \"quote\"\nline and \\slash."
+    assert quote_config(raw) == std.json.encode(raw)
+    assert !valid_env("sensitive value")
+    assert valid_env("LOCAL_USER_KEY")
+}
+
+test "browser errors distinguish DNS and HTTP from model failures" {
+    assert failure_message("page","",6).contains("DNS")
+    assert !failure_message("page","",22).contains("model")
+}

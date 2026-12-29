@@ -1,0 +1,8 @@
+Package {
+    name: "agencyctl"
+    version: "0.9.0"
+    entry: "agencyctl.main"
+    // Supply std.os.Libc to Blood's standard VT mode and window-size queries.
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "agency" }]
+}

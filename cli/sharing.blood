@@ -1,0 +1,21 @@
+namespace agencyctl
+
+priv fn print_sharing(r:agency.Sharing,json:bool) -> u8 needs {std.sys.Stdio} {
+    if !r.error.is_empty() { return error(r.error) }
+    if json { emit(std.json.encode(r));return 0 }
+    emit("${r.mode} · ${r.limits} · ${agency.count_label(r.providers,"provider")} · ${agency.count_label(r.files.len(),"file")} (${agency.file_size(r.bytes)})")
+    for person in r.people {
+        let scope=if person.first { "First" } else { "Possible" }
+        let model=if person.model.is_empty() { "provider default" } else { person.model.clone() }
+        let effort=if person.effort.is_empty() { "" } else { " · ${person.effort}" }
+        let state=if person.enabled { "" } else { " · disabled" }
+        emit("$scope · ${person.name} (${person.role}) · ${person.provider} · ${person.destination} · $model$effort$state")
+    }
+    for file in r.files { emit("  ${file.name} · ${agency.file_size(file.bytes)}") }
+    if r.people.len()>1 { emit("Delegation or a question may share this request and its files with the listed providers.") }
+    if r.repository { emit("Repository work may include source excerpts from the isolated copy.") }
+    if r.visual_reviewer!=0 { emit("Visual review on · desktop and mobile screenshots may go to ${r.visual_destination} (#${r.visual_reviewer}).") }
+    if r.queued { emit("A new message queues behind the current run. Its routing and limits may change before it starts.") }
+    emit("Preview only. No request sent.")
+    0
+}

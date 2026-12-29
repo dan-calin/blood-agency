@@ -1,0 +1,98 @@
+namespace agency
+
+test "renaming and moving preserve stable IDs, permissions and original content" {
+    let db=agency_store()
+    let dept=db.departments[0].id
+    let chat=room_create(mut db,100,104,"Private").id
+    let channel=room_create(mut db,100,0,"Roadmap").id
+    let other=group_create(mut db,"Clients").id
+    assert rename_group(mut db,10," Office ").id==10
+    assert rename_group(mut db,10,"clients").id==0 && db.groups[0].name=="Office"
+    assert rename_department(mut db,dept,"Product team").id==dept
+    assert rename_department(mut db,dept,"  ").id==0
+    assert rename_room(mut db,chat,"Notes").id==chat
+    assert rename_room(mut db,channel,"Team chat").id==0
+    assert rename_room(mut db,channel,"Plans").id==channel
+    assert move_project(mut db,100,other).id==100
+    assert remove_group(mut db,other).id==0
+    assert remove_group(mut db,10).id==10
+    assert remove_group(mut db,other).id==0
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(copy) && copy.projects[0].group==other && copy.projects[0].lead==102
+    assert copy.rooms[1].direct==104 && copy.rooms[1].name=="Notes" && copy.departments[0].name=="Product team"
+    assert move_project(mut copy,100,0,"Clients").id==0
+    assert move_project(mut copy,100,0,"New office").id==100 && copy.groups.len()==2
+    assert valid_store(copy)
+}
+
+test "archiving preserves history and permits no send or revival before restore" {
+    let db=agency_store()
+    assert set_project_archived(mut db,100,true).id==0
+    assert set_channel_archived(mut db,101,true).id==0
+    let next=room_create(mut db,100,0,"Roadmap").id
+    let other=project_edit(mut db,0,10,"Other","","mixed").id
+    let dm=room_create(mut db,100,104,"One").id
+    assert set_channel_archived(mut db,dm,true).id==0
+    let run=start(mut db,101,102,"team","A brief",100).id
+    assert run>0 && set_project_archived(mut db,100,true).id==0
+    assert set_channel_archived(mut db,101,true).id==0
+    let job=claim(mut db,120)
+    let queued=send_message(mut db,101,102,"team","Another brief",130).id
+    receive(mut db,job,1,Reply {text:"Finished"},140)
+    assert live_run(db,101)==0 && queued_count(db,101)==1
+    assert set_channel_archived(mut db,101,true).id==0 && set_project_archived(mut db,100,true).id==0
+    assert remove_queued(mut db,queued).id==queued
+    assert set_channel_archived(mut db,101,true).id==101 && room_for(db,100)==next
+    assert start(mut db,101,102,"team","Hidden",150).id==0
+    assert set_project_archived(mut db,100,true).id==100 && first_project(db)==other
+    assert room_create(mut db,100,0,"Blocked").id==0
+    let copy=std.json.decode<Store>(std.json.encode(db))?
+    assert valid_store(copy) && copy.posts[0].body=="A brief"
+    assert set_project_archived(mut copy,100,false).id==100 && room_for(copy,100)==next
+    assert set_channel_archived(mut copy,101,false).id==101 && room_for(copy,100)==101
+    assert copy.missions[0].result=="Finished" && valid_store(copy)
+}
+
+test "GPU detection is independent from language and CPU retries cannot rearm a live mic" {
+    let db=agency_store()
+    let old=std.json.decode<Settings>("{}")?
+    assert !old.voice_cpu && old.pins.is_empty()
+    assert !set_option(mut db,"voice-device","bad").error.is_empty()
+    assert set_option(mut db,"voice-device","cpu").error.is_empty()
+    assert set_option(mut db,"voice-language","auto").error.is_empty()
+    assert set_option(mut db,"voice-model","turbo").error.is_empty()
+    let copy=std.json.decode<Settings>(std.json.encode(db.settings))?
+    assert copy.voice_cpu && copy.voice_turbo && copy.voice_language=="auto"
+    assert set_option(mut db,"voice-device","auto").error.is_empty() && !db.settings.voice_cpu
+    let v=Voice {phase:"opening",accelerated:true,language:"ro"}
+    voice_failure(mut v,15,"no loader")
+    assert v.phase=="start" && !v.accelerated && v.cpu_only && v.language=="ro" && v.started==15
+    voice_failure(mut v,17,"failed")
+    assert v.phase.is_empty() && v.error=="failed"
+    v=Voice {phase:"opening",accelerated:true}
+    let bytes=std.bytes.Bytes.new()
+    bytes.push_bytes(std.bytes.of_str("READY\nDEVICE GPU AMD Radeon\nPARTIAL Bună\n"))
+    voice_lines(mut v,mut bytes,22)
+    assert v.phase=="listening" && v.partial=="Bună" && v.device=="AMD Radeon"
+    voice_failure(mut v,25,"lost driver")
+    assert v.phase.is_empty() && v.partial.is_empty() && v.error=="lost driver"
+    v=Voice {phase:"thinking",accelerated:true,path:"test.wav"}
+    voice_failure(mut v,27,"device lost")
+    assert v.phase=="start" && v.cpu_only && v.path=="test.wav"
+}
+
+test "group removal checks all names before rehoming existing and archived projects" {
+    let db=agency_store()
+    let other=group_create(mut db,"Other group").id
+    let first=project_edit(mut db,0,10,"System","","mixed").id
+    let duplicate=project_edit(mut db,0,other,"System","","mixed").id
+    assert set_project_archived(mut db,first,true).id==first
+    db.settings.pins=[10,100]
+    let before=std.json.encode(db)
+    assert remove_group(mut db,10,other).id==0 && std.json.encode(db)==before
+    assert project_edit(mut db,duplicate,other,"New system","","mixed").id==duplicate
+    assert remove_group(mut db,10,other).id==10
+    for p in db.projects { assert p.group==other }
+    assert db.groups.len()==1 && db.settings.pins.len()==1 && db.settings.pins[0]==100
+    assert db.projects[1].archived && valid_store(db)
+}

@@ -1,0 +1,137 @@
+namespace studio
+
+// Only explicit pastes request data from the system clipboard. Drops are
+// buffered by the native shell, scoped to the currently displayed chat.
+pub extern service TransferHost {
+    fn zone(host:u64,room:u64,x:f32,y:f32,w:f32,h:f32) -> u64 = "agency_transfer_zone"
+    fn read(host:u64,room:u64,clip:u64,mut kind:u64,mut width:u64,mut height:u64) -> u64 = "agency_transfer_read"
+    fn copy(host:u64,clip:u64,mut out:[u8]) -> u64 = "agency_transfer_copy"
+}
+
+priv fn hex_value(c:u8) -> u8 {
+    if c>='0' && c<='9' { return c-'0' }
+    if c>='A' && c<='F' { return c-'A'+10 }
+    if c>='a' && c<='f' { return c-'a'+10 }
+    255
+}
+
+// Only treat negotiated file-list formats as paths. A URL or path in plain
+// clipboard text is always a message. Never fetch remote URIs.
+priv fn file_uri(raw:str) -> str {
+    if raw.len()>98304 || raw.contains("?") || raw.contains("#") { return "" }
+    let index:u64=if raw.starts_with("file:///") { 7 }
+        else if raw.starts_with("file://localhost/") { 16 }
+        else if raw.starts_with("file:/") && !raw.starts_with("file://") { 5 }
+        else { return "" }
+    let bytes=std.bytes.Bytes.new()
+    while index<raw.len() {
+        let b=raw.byte(index)
+        if b=='%' {
+            if index+2>=raw.len() { return "" }
+            let hi=hex_value(raw.byte(index+1))
+            let lo=hex_value(raw.byte(index+2))
+            if hi>=16 || lo>=16 { return "" }
+            b=hi*16+lo
+            index+=2
+        }
+        if b==0 || b=='\n' || b=='\r' { return "" }
+        bytes.push_byte(b)
+        index+=1
+    }
+    let path=bytes.to_str() ?? ""
+    if path.starts_with("//") || !path.starts_with("/") { return "" }
+    move path
+}
+
+priv fn uri_paths(raw:str) -> Vec<str> {
+    let paths:Vec<str>=[]
+    for line in raw.split("\n") {
+        let text=line.trim()
+        if text.is_empty() || text.starts_with("#") { continue }
+        if paths.is_empty() && (text=="copy" || text=="cut") { continue }
+        let path=file_uri(text)
+        if path.is_empty() { return [] }
+        paths.push(move path)
+    }
+    move paths
+}
+
+priv fn pick_paths(mut s:State,files:Vec<str>) needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if files.is_empty() { s.error="Choose files stored on this device.";return }
+    for path in files {
+        if !std.path.is_abs_in(std.path.host_flavor(),path) || path.starts_with("\\\\") || path.starts_with("//") {
+            s.error="Choose files stored on this device."
+            continue
+        }
+        add_path(mut s,path)
+    }
+}
+
+priv fn pasted_image(mut s:State,move data:Vec<u8>,clip:bool) {
+    let name=if clip { "Clipboard" } else { "Dropped image" }
+    let ext=if data.len()>=2 && data[0]==255 && data[1]==216 { "jpg" }
+        else if data.len()>=4 && data[0]=='R' { "webp" } else { "png" }
+    let item=agency.picked("$name.$ext",move data)
+    if !item.file.mime.starts_with("image/") {
+        s.error="Paste a PNG, JPEG or WebP image or choose a local file."
+        return
+    }
+    add_local(mut s,move item)
+}
+
+priv fn receive_transfer(mut s:State,host:u64,clip:bool) -> bool
+    needs {TransferHost,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if s.read_only || s.page!="chat" || agency.voice_busy(s.voice) { return true }
+    let source:u64=if clip { 1 } else { 0 }
+    let kind:u64=0
+    let width:u64=0
+    let height:u64=0
+    let n=TransferHost.read(host,s.room,source,mut kind,mut width,mut height)
+    if kind==0 { return false }
+    s.info=""
+    s.error=""
+    if kind==6 || n>agency.MAX_BATCH { s.error="Attachments can total up to 1 GB per message.";return true }
+    if n==0 {
+        s.error="Could not read that selection. Choose a local file or paste a supported image."
+        return true
+    }
+    let raw=std.bytes.Bytes.zeroed(n)
+    let dst:[u8]=raw.slice_mut(0,n)
+    if TransferHost.copy(host,source,mut dst)!=n { s.error="The clipboard changed. Try again.";return true }
+    match kind {
+        1 => pick_paths(mut s,ui.desktop.decode_nul_paths(raw.view_of()) ?? [])
+        2 => pick_paths(mut s,uri_paths(raw.to_str() ?? ""))
+        3 => pasted_image(mut s,raw.into_vec(),clip)
+        4 => {
+            if width==0 || height==0 || width>25000000 || height>25000000 || width*height*4!=n {
+                s.error="Invalid bitmap size."
+                return true
+            }
+            let src=image.Image {w:width.to_u32(),h:height.to_u32(),pixels:raw.into_vec()}
+            let .Ok(png)=try image.png_encode(src) else { s.error="Unable to convert this image to PNG.";return true }
+            pasted_image(mut s,move png,clip)
+        }
+        _ => s.error="Unsupported clipboard format."
+    }
+    if s.error.is_empty() {
+        s.form=Form {}
+        s.focus="message"
+    }
+    true
+}
+
+priv fn drop_zone(mut s:State,host:u64,scene:ui.Scene<Msg>) -> bool
+    needs {TransferHost,std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let root=ui.key("root")
+    let covered=scene.rect_of(root.child("slide-over")).is_some() || scene.rect_of(root.child("intro")).is_some()
+    let enabled=s.tour.step==0 && s.page=="chat" && !covered && !s.read_only && s.form.page.is_empty() && !agency.voice_busy(s.voice) && s.req.is_empty()
+    let status:u64=0
+    let id=ui.key("root").child("agency").child("main").child("work").child("chat")
+    if enabled && scene.rect_of(id) is .Some(r) {
+        status=TransferHost.zone(host,s.room,r.x,r.y,r.w,r.h)
+    } else { let _=TransferHost.zone(host,0,0.0,0.0,0.0,0.0) }
+    let before=s.drop_hover
+    s.drop_hover=(status & 2)!=0
+    if (status & 1)!=0 { return receive_transfer(mut s,host,false) }
+    before!=s.drop_hover
+}

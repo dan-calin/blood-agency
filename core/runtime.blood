@@ -1,0 +1,384 @@
+namespace agency
+
+// A live process is owned exactly once and is never serialized. Each pump consumes
+// finished children, keeps unfinished children, and kills children of stopped runs.
+pub struct Flight {
+    pub task: u64
+    pub attempt: u64
+    pub kind: str
+    pub resume: str = ""
+    pub web_task: u64 = 0
+    pub deadline: u64
+    pub idle_ms: u64 = 0
+    pub child: std.sys.IoChild
+    pub input: Vec<u8>
+    pub sent: u64 = 0
+    pub closed: bool = false
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub err: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Runtime {
+    pub home: str
+    pub error: str = ""
+    pub notice: str = ""
+    pub dirty: bool = false
+    pub artifact_count: u64 = 0
+    pub question_count: u64 = 0
+    pub running: u64 = 0
+    pub paused: bool = false
+    pub test_alert: bool = false
+    pub test_provider: u64 = 0
+    pub probing: u64 = 0
+    // Session-only evidence. Locating an executable tells us nothing about
+    // credentials. Editing a connection invalidates its last explicit test.
+    pub tests: Map<u64,str> = []
+    pub role: RoleDraft = RoleDraft {}
+    pub local_models:LocalModels=LocalModels {}
+}
+
+pub fn runtime(home: str, db: Store) -> Runtime {
+    Runtime { home: home.clone(), artifact_count: db.artifacts.len(), question_count: db.inbox.len() }
+}
+
+pub fn close_all(move flights: Vec<Flight>) needs { std.sys.Process } {
+    for job in move flights {
+        let Flight { child, .. } = move job
+        child.abort()
+    }
+}
+
+priv fn begin_request(mut next: Vec<Flight>, spec: Launch, task: u64, attempt: u64, at: u64) -> str needs { std.sys.Process } {
+    if !spec.error.is_empty() { return spec.error.clone() }
+    let child = try std.sys.spawn_io(spec.command, std.sys.SpawnOptions.piped())
+    match move child {
+        .Err(_) => "Could not launch ${spec.kind}. Verify the executable and its permissions."
+        .Ok(c) => {
+            let timeout=if spec.idle_ms!=0 { spec.idle_ms } else { spec.command.timeout_ns/1000000 }
+            next.push_linear(Flight { task, attempt, kind: spec.kind.clone(),resume:spec.resume.clone(),web_task:spec.web_task,deadline:at+timeout,idle_ms:spec.idle_ms,
+                child: move c, input: std.bytes.of_str(spec.input) })
+            ""
+        }
+    }
+}
+
+priv fn advance(mut job: Flight) -> str needs { std.sys.Process } {
+    if !job.closed {
+        // Stream bounded bursts so multi-megabyte image payloads do not
+        // spend one whole scheduler tick per 4 KiB. Never block the UI.
+        for _chunk in 0..48u64 {
+            if job.sent>=job.input.len() { break }
+            let bytes = job.input.view_of()
+            let end = std.num.min<u64>(job.sent + 65536, job.input.len())
+            let result = try job.child.write_some(bytes[job.sent..end])
+            match result {
+                .Ok(n) => { if n==0 { break }; job.sent += n }
+                .Err(e) => { if e.kind is .WouldBlock { break }; return "The provider closed its input. Check authentication and its command-line version." }
+            }
+        }
+        if job.sent >= job.input.len() {
+            job.child.close_stdin()
+            job.closed = true
+            job.input = []
+        }
+    }
+    for _i in 0..12u64 {
+        let n = job.child.read_stdout_within(mut job.out, 0) ?? 0
+        let e = job.child.read_stderr_within(mut job.err, 0) ?? 0
+        if job.out.len() + job.err.len() > 3000000 { return "The provider exceeded the 3 MB response limit." }
+        if n == 0 && e == 0 { break }
+    }
+    ""
+}
+
+pub fn execute(spec: Launch) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(spec.command, std.sys.SpawnOptions.piped())?
+    if !spec.input.is_empty() {
+        let sent = try child.write_all(spec.input)
+        if sent is .Err(e) {
+            child.abort()
+            fail move e
+        }
+    }
+    child.close_stdin()
+    child.close()?
+}
+
+priv fn completed(mut db: Store, mut rt: Runtime, mut next: Vec<Flight>, move job: Flight, at: u64)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let Flight { child, task, kind, attempt, out, err, resume, web_task, .. } = move job
+    let drafting=kind.starts_with("role-draft-")
+    let probe=kind.starts_with("test-provider-")
+    if probe { rt.probing=0 }
+    let .Ok(done) = try child.close() else {
+        if kind=="model-list" {rt.local_models=local_model_result(7,"");return}
+        if kind=="app-check" {
+            complete_browser_check(mut db,rt.home,mut next,task,attempt,web_task,resume,255,"",at)
+            return
+        }
+        if drafting { rt.role=RoleDraft {error:"The provider stopped responding to the role request."};return }
+        if probe { rt.notice="The provider stopped responding to the test.";return }
+        if task != 0 { fail_task(mut db, task, "The provider stopped responding.", true, at) }
+        else { rt.notice = "Could not deliver a notification. Your Inbox is up to date." }
+        return
+    }
+    let status: u64 = match done.status { .Code(n) => n.to_u64(), _ => 255 }
+    if kind=="model-list" {
+        let result=out.into_str_lossy()
+        result.push(done.stdout)
+        rt.local_models=local_model_result(status,result)
+        return
+    }
+    if drafting {
+        let transport=kind.replace("role-draft-","")
+        if status!=0 {
+            let diagnostic=err.into_str_lossy()
+            diagnostic.push(done.stderr)
+            rt.role=RoleDraft {error:failure_message(transport,diagnostic,status)}
+        } else {
+            let result=out.into_str_lossy()
+            result.push(done.stdout)
+            rt.role=role_result(transport,result)
+        }
+        return
+    }
+    if probe {
+        let transport=kind.replace("test-provider-","")
+        let name=provider_name(db,attempt)
+        if status!=0 {
+            let diagnostic=err.into_str_lossy()
+            diagnostic.push(done.stderr)
+            rt.notice="$name: ${failure_message(transport,diagnostic,status)}"
+        } else {
+            let result=out.into_str_lossy()
+            result.push(done.stdout)
+            if provider_text(transport,result).trim()=="AGENCY_OK" {
+                rt.tests.insert(attempt,"Test passed")
+                rt.notice="$name responded to the connection test."
+            } else { rt.notice="$name responded without the expected confirmation." }
+        }
+        return
+    }
+    if task == 0 {
+        if status != 0 { rt.notice = "$kind delivery failed. Your Inbox is up to date." }
+        else if kind=="test-alert" {
+            let result=out.into_str_lossy()
+            result.push(done.stdout)
+            rt.notice=alert_receipt(result)
+        }
+        return
+    }
+    if kind=="app-check" {
+        let output=out.into_str_lossy()
+        output.push(done.stdout)
+        complete_browser_check(mut db,rt.home,mut next,task,attempt,web_task,resume,status,output,at)
+        return
+    }
+    if kind.starts_with("repo-") {
+        let diagnostic=err.into_str_lossy()
+        diagnostic.push(done.stderr)
+        let output=out.into_str_lossy()
+        output.push(done.stdout)
+        advance_repo(mut db,rt.home,mut next,task,attempt,kind,status,output,diagnostic,at)
+        return
+    }
+    if status != 0 {
+        let diagnostic = err.into_str_lossy()
+        diagnostic.push(done.stderr)
+        let reason = failure_message(kind, diagnostic, status)
+        fail_task(mut db, task, reason, status == 7 || status == 28 || diagnostic.contains("503"), at)
+        return
+    }
+    let raw = out.into_str_lossy()
+    raw.push(done.stdout)
+    if raw.len() > 2200000 { fail_task(mut db, task, "The response exceeded the size limit.", false, at); return }
+    let .Some(i) = find_task(db, task) else { return }
+    if kind == "page" {
+        let cwd = workdir(rt.home, db.tasks[i].mission, task)
+        let spec = browser_render(raw, cwd)
+        let error = begin_request(mut next, spec, task, attempt, at)
+        if !error.is_empty() { fail_task(mut db, task, error, false, at) }
+        return
+    }
+    let content = provider_text(kind, raw)
+    if content.is_empty() {
+        if kind == "completion" {
+            let issue = completion_issue(raw)
+            if !issue.is_empty() {
+                fail_task(mut db, task, issue, false, at)
+                return
+            }
+        }
+        fail_task(mut db, task, "The provider returned no usable text. Check the endpoint, model and sign-in.", true, at)
+        return
+    }
+    // Successful traffic confirms the connection in this session. It
+    // does not certify the configured model ID or all agent overrides.
+    if kind!="browser" && db.tasks[i].provider!=0 && rt.probing!=db.tasks[i].provider {
+        rt.tests.insert(db.tasks[i].provider,"Responded")
+    }
+    if db.tasks[i].kind=="visual" {
+        if db.tasks[i].status=="running" && db.tasks[i].attempts==attempt { visual_answer(mut db,i,content,at) }
+        return
+    }
+    let reply = if kind == "browser" {
+        Reply { text: "Source ${db.tasks[i].prompt} (untrusted page excerpt)\n${cut(content, 9000)}" }
+    } else { parse_reply(content) }
+    if kind!="browser" && start_browser_check(mut db,rt.home,mut next,i,reply,content,at) { return }
+    receive(mut db, task, attempt, reply, at)
+}
+
+priv fn still_wanted(db: Store, job: Flight) -> bool {
+    if job.task == 0 { return true }
+    let .Some(i) = find_task(db, job.task) else { return false }
+    let t = db.tasks[i]
+    t.attempts == job.attempt && t.status == "running"
+}
+
+pub fn flush(mut db: Store, mut rt: Runtime) -> bool needs { std.sys.Fs } {
+    if !rt.dirty { return true }
+    if !save_store(rt.home, mut db) {
+        rt.error = "Checkpoint failed. Work is suspended. Check disk space and folder access."
+        return false
+    }
+    if db.artifacts.len() > rt.artifact_count {
+        if materialize(rt.home, db, rt.artifact_count) { rt.artifact_count = db.artifacts.len() }
+        else { rt.notice = "Draft saved in history. Could not write its file to disk." }
+    }
+    rt.error = ""
+    rt.dirty = false
+    true
+}
+
+pub fn pump(mut db: Store, mut rt: Runtime, move previous: Vec<Flight>, at: u64) -> Vec<Flight>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let next = Vec.new_linear<Flight>()
+    if expire_runs(mut db,at) { rt.dirty = true }
+    for old in move previous {
+        let job = move old
+        if !still_wanted(db, job) || (job.kind.starts_with("role-draft-") && !rt.role.active) ||
+            (job.kind=="model-list" && (!rt.local_models.active || job.resume!=rt.local_models.endpoint)) {
+            let Flight { child, .. } = move job
+            child.abort()
+            continue
+        }
+        // Drain ready bytes first so a slow frame cannot discard a live reply.
+        let before=job.out.len()+job.err.len()
+        let error=advance(mut job)
+        if job.idle_ms!=0 && job.out.len()+job.err.len()>before { job.deadline=at+job.idle_ms }
+        let exited=(job.child.try_wait() ?? .None).is_some()
+        if !exited && error.is_empty() && at>=job.deadline {
+            error=if job.idle_ms==0 { "The operation timed out." }
+                else { "No provider output for ${count_label(job.idle_ms/60000,"minute")}. The call was stopped." }
+        }
+        if !error.is_empty() {
+            let drafting=job.kind.starts_with("role-draft-")
+            let probe=job.kind.starts_with("test-provider-")
+            let checking=job.kind=="app-check"
+            let listing=job.kind=="model-list"
+            let Flight { child, task, attempt,web_task,resume,.. } = move job
+            child.abort()
+            if checking {
+                complete_browser_check(mut db,rt.home,mut next,task,attempt,web_task,resume,255,"",at)
+                rt.dirty=true
+            } else if task != 0 { fail_task(mut db, task, error, true, at); rt.dirty = true }
+            else if listing {rt.local_models=local_model_result(7,"")}
+            else if drafting { rt.role=RoleDraft {error:move error} }
+            else if probe { rt.probing=0; rt.notice="Provider test interrupted. $error" }
+            else { rt.notice = "Notification delivery was interrupted. Your Inbox is up to date." }
+            continue
+        }
+        if exited {
+            if job.task != 0 { rt.dirty = true }
+            completed(mut db, mut rt, mut next, move job, at)
+        } else {
+            next.push_linear(move job)
+        }
+    }
+    if !rt.paused && dispatch_messages(mut db,at) { rt.dirty=true }
+    if rt.paused || !flush(mut db, mut rt) {
+        rt.running = next.len_linear()
+        return move next
+    }
+    if rt.local_models.pending {
+        rt.local_models.pending=false
+        let spec=local_model_request(rt.local_models.endpoint,rt.home)
+        let issue=begin_request(mut next,spec,0,0,at)
+        if issue.is_empty() {rt.local_models.active=true}
+        else {rt.local_models=LocalModels {error:move issue}}
+    }
+    if role_pending(rt.role) {
+        let id=rt.role.provider
+        if find_provider(db,id) is .Some(i) {
+            let spec=role_request(db.providers[i],rt.role.title,rt.role.summary,rt.home,rt.role.model,rt.role.effort)
+            spec.kind="role-draft-${spec.kind}"
+            let issue=begin_request(mut next,spec,0,id,at)
+            if issue.is_empty() { rt.role.active=true }
+            else { rt.role=RoleDraft {error:move issue} }
+        } else { rt.role=RoleDraft {error:"Choose an enabled provider."} }
+    }
+    if rt.test_provider!=0 && rt.probing==0 {
+        let id=rt.test_provider
+        rt.test_provider=0
+        if find_provider(db,id) is .Some(i) {
+            rt.tests.insert(id,"Test failed")
+            let spec=connection_test(db.providers[i],rt.home)
+            spec.kind="test-provider-${spec.kind}"
+            let issue=begin_request(mut next,spec,0,id,at)
+            if issue.is_empty() { rt.probing=id; rt.notice="Testing ${db.providers[i].name}…" }
+            else { rt.notice=move issue }
+        }
+    }
+    if rt.test_alert {
+        rt.test_alert=false
+        let issue=begin_request(mut next,notification(rt.home,true),0,0,at)
+        if !issue.is_empty() { rt.notice=issue.clone() }
+    }
+    for _i in 0..db.settings.parallel {
+        let before = db.inbox.len()
+        let posts=db.posts.len()
+        let id = claim(mut db, at)
+        if db.inbox.len() != before || db.posts.len()!=posts { rt.dirty = true }
+        if id == 0 { break }
+        rt.dirty = true
+        if !flush(mut db, mut rt) {
+            fail_task(mut db, id, "Retry after the storage problem is fixed.", false, at)
+            break
+        }
+        let .Some(i) = find_task(db, id) else { break }
+        let attempt = db.tasks[i].attempts
+        let cwd = workdir(rt.home, db.tasks[i].mission, id)
+        let error = if (try std.sys.Fs.make_dir_all(cwd)).is_err() { "Could not create an isolated task folder." } else {
+            let spec = if repo_task(db.tasks[i].kind) { repo_start(db,db.tasks[i],rt.home) } else { request_for(db, db.tasks[i], cwd,rt.home) }
+            begin_request(mut next, spec, id, attempt, at)
+        }
+        if !error.is_empty() {
+            // The claim reserved a call durably, but no child started. Never
+            // charge local validation or launch failures. Once a process
+            // starts it may have sent the request, so later failures count.
+            if model_task(db.tasks[i].kind) && find_mission(db,db.tasks[i].mission) is .Some(m) {
+                db.tasks[i].attempts-=1
+                db.missions[m].used-=1
+            }
+            fail_task(mut db, id, error, false, at)
+            rt.dirty = true
+        }
+    }
+    if flush(mut db, mut rt) && db.inbox.len() > rt.question_count {
+        if db.settings.notifications {
+            let issue = begin_request(mut next, notification(rt.home), 0, 0, at)
+            if !issue.is_empty() { rt.notice = issue }
+        }
+        if db.settings.webhook {
+            // One OS reminder per batch, one webhook event per unresolved decision.
+            for i in rt.question_count..db.inbox.len() {
+                if db.inbox[i].resolved { continue }
+                let issue = begin_request(mut next, webhook_request(db.inbox[i].id, rt.home), 0, 0, at)
+                if !issue.is_empty() { rt.notice = issue }
+            }
+        }
+        rt.question_count = db.inbox.len()
+    }
+    rt.running = next.len_linear()
+    move next
+}

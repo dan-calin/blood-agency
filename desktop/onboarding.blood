@@ -1,0 +1,102 @@
+namespace studio
+
+priv fn show_start(s:State) -> bool {
+    s.tour.step==0 && s.page=="chat" && s.db.settings.welcome_pending && !s.read_only && s.project==100 && s.room==101 && s.mode=="team" &&
+    s.draft.is_empty() && s.picks.is_empty() && !agency.voice_busy(s.voice) && s.db.missions.is_empty()
+}
+
+priv fn welcome_link(mut v:ui.View<Msg>,key:str,title:str,move action:Msg) {
+    let st=v.style(ui.Style {hover_bg:.Some(col(SOFT)),pressed_bg:.Some(col(SOFT)),color:.Some(col(SUB)),
+        border:.Some(ui.Color.from_rgb(0,0.0)),pressed_border:.Some(col(TEXT)),border_w:2.0,
+        radius:7.0,font:ui.Font.aligned(13.0,ui.FACE_MEDIUM,.Center),pad:ui.Insets.xy(10.0,4.0)})
+    v.button_box(key,title,.Hug,.Fixed(30.0),st,move action)
+}
+
+priv fn first_minute(s:State,mut v:ui.View<Msg>,height:f32) {
+    let tight=height<WELCOME_HEIGHT
+    v.col("welcome",ui.Box {h:.Fill,align:.Center,justify:.Center,pad:ui.Insets.xy(19.0,0.0)}) { mut v =>
+        welcome_drop(mut v,if s.db.settings.welcome_motion { s.pulse_ns } else { 0 },tight)
+        gap(mut v,"after-mark",if tight { 8.0 } else { 16.0 })
+        centered(mut v,"title","Welcome to Blood Agency",if tight { 25.0 } else { 31.0 },TEXT,ui.FACE_SEMIBOLD)
+        v.describe_heading()
+        gap(mut v,"after-title",8.0)
+        v.col("intro",ui.Box {max_w:600.0,align:.Center,gap:6.0}) { mut v =>
+            centered(mut v,"promise","See how to brief your team, answer questions and find their work.",15.5,SUB)
+            centered(mut v,"scope","${agency.TOUR_STEPS} quick stops. No account or model needed.",14.0,MUTE)
+        }
+        gap(mut v,"after-intro",if tight { 14.0 } else { 23.0 })
+        v.row("actions",ui.Box {justify:.Center,gap:10.0,align:.Center}) { mut v =>
+            button(mut v,"tour","Take a tour",act("tour"),true)
+            button(mut v,"local","Use a local model",act("form-local"))
+        }
+        gap(mut v,"before-other",11.0)
+        v.row("other",ui.Box {justify:.Center,align:.Center,gap:10.0}) { mut v =>
+            welcome_link(mut v,"providers","Set up a provider",act("welcome-providers"))
+            welcome_link(mut v,"skip","Skip for now",act("skip-welcome"))
+        }
+    }
+}
+
+// No live send button on the sign-in-free welcome screen. Keep the same
+// content path and modal layer as the rest of the app for keyboard routing.
+priv fn start_view(s:State,mut v:ui.View<Msg>,height:f32) {
+    v.row("agency",ui.Box.fill()) {mut v =>
+        if s.form.page.is_empty() {
+            v.key(.Escape,ui.Mods {},act("skip-welcome"))
+            v.key(.F {n:1},ui.Mods {},act("tour"))
+        }
+        v.col("main",ui.Box.fill()) {mut v =>
+            banner(s,mut v)
+            v.row("work",ui.Box.fill()) {mut v =>
+                v.col("chat",ui.Box.fill()) {mut v => first_minute(s,mut v,height)}
+            }
+        }
+    }
+}
+
+priv fn onboarding_links(mut v:ui.View<Msg>) {
+    v.row("onboarding",ui.Box.row(10.0)) { mut v =>
+        button(mut v,"tour","Take a tour",act("tour"))
+        button(mut v,"local","Use a local model",act("form-local"))
+    }
+}
+
+priv fn local_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    let catalog=s.rt.local_models
+    paragraph(mut v,"start","Start your local server with a model loaded. Set its chat URL, then find a model or enter its ID.",14.0,SUB)
+    field(mut v,"endpoint","Chat completions URL","Chat completions URL",f.endpoint)
+    v.col("model",ui.Box {gap:6.0}) {mut v =>
+        label(mut v,"name","Model ID",13.0,SUB,ui.FACE_MEDIUM)
+        v.row("actions",ui.Box.row(8.0)) {mut v =>
+            input(mut v,"agent-model","Model ID (e.g. qwen3:8b)",f.model)
+            if catalog.pending || catalog.active {label(mut v,"busy","Looking…",13.0,SUB)}
+            else {button(mut v,"find","Find models",act("find-local"))}
+        }
+        if !catalog.error.is_empty() {
+            paragraph(mut v,"lookup-error",catalog.error,13.0,AMBER)
+            v.describe_live_polite()
+        } else if catalog.names.is_empty() {
+            paragraph(mut v,"scope","Find models asks only this server for IDs. It sends no chat or files.",12.5,MUTE)
+        } else {
+            let from=f.section
+            let end=std.num.min<u64>(from+4,catalog.names.len())
+            for i in from..end {
+                let id=catalog.names[i]
+                choice(mut v,"local-$i",agency.compact(id,49),f.model==id,act("pick-local",i))
+            }
+            if catalog.names.len()>4 {
+                v.row("pages",ui.Box.row(8.0)) {mut v =>
+                    label(mut v,"progress","${from+1}–$end of ${catalog.names.len()}",13.0,SUB)
+                    v.space()
+                    if from>0 {button(mut v,"prev","Previous",act("page-local",from-4))}
+                    if end<catalog.names.len() {button(mut v,"next","Next",act("page-local",end))}
+                }
+            }
+        }
+    }
+    paragraph(mut v,"scope",if f.active { "Everyone in Studio will use this model. Start in Direct to talk to Mara, or switch to Team to delegate." }
+        else { "Creates a separate local project with every role on this model. Your existing teams keep their providers." },13.5,SUB)
+    toggler(mut v,"default","Also use for new projects and hires",f.flag,act("local-default"))
+    paragraph(mut v,"trust","Use a trusted server on localhost or 127.0.0.1. Saving makes no request. Check the connection in Providers → Test.",13.0,MUTE)
+}

@@ -1,0 +1,422 @@
+namespace studio
+
+// Keep the target in the action, independent of the currently selected chat.
+priv struct ContextItem {
+    key:str
+    title:str
+    glyph:str
+    id:u64
+    danger:bool=false
+    divider:bool=false
+}
+
+priv struct ContextMenu {
+    x:f32=0.0
+    y:f32=0.0
+    heading:str=""
+    items:Vec<ContextItem>=[]
+    cursor:u64=0
+    keyboard:bool=false
+}
+
+priv fn context_input(kind:str,id:u64,move event:ui.InputEvent) -> ui.Reply<Msg> {
+    match event.kind {
+        .Down {button:.Right,..} => .Send(.Context {kind:kind.clone(),id,x:event.rect.x+event.x,y:event.rect.y+event.y})
+        _ => .Pass
+    }
+}
+
+priv fn context_target(mut v:ui.View<Msg>,kind:str,id:u64=0) {
+    v.on_input(|move e| context_input(kind,id,move e))
+}
+
+priv fn option_row(mut menu:ContextMenu,key:str,id:u64,glyph:str,title:str,divider:bool=false,danger:bool=false) {
+    menu.items.push(ContextItem {key:key.clone(),title:title.clone(),glyph:glyph.clone(),id,divider,danger})
+}
+
+priv fn pin_option(s:State,mut menu:ContextMenu,id:u64) {
+    if !s.read_only { option_row(mut menu,"pin",id,"pin",if selected(s.db.settings.pins,id) { "Unpin" } else { "Pin to top" },true) }
+}
+
+priv fn archive_count(s:State) -> u64 {
+    let total:u64=0
+    for p in s.db.projects { if p.archived { total+=1 } }
+    for r in s.db.rooms { if r.archived && r.direct==0 { total+=1 } }
+    total
+}
+
+priv fn open_context(mut s:State,kind:str,id:u64,x:f32,y:f32) {
+    if !s.form.page.is_empty() || agency.voice_busy(s.voice) || s.intro_ns<INTRO_NS { return }
+    let menu=ContextMenu {x,y}
+    let edit=!s.read_only
+    match kind {
+        "projects" => {
+            menu.heading="Projects"
+            if edit {
+                option_row(mut menu,"form-project",0,"project","New project")
+                option_row(mut menu,"form-group",0,"group","New group")
+                if archive_count(s)>0 { option_row(mut menu,"form-archive",0,"archive","Archived items") }
+            }
+            option_row(mut menu,"fold-all",0,"right","Collapse all")
+            option_row(mut menu,"unfold-all",0,"down","Expand all")
+            option_row(mut menu,"sidebar",0,"sidebar","Hide sidebar",true)
+        }
+        "group" => {
+            for g in s.db.groups { if g.id==id { menu.heading=g.name.clone();break } }
+            if menu.heading.is_empty() { return }
+            let folded=selected(s.collapsed,id)
+            if edit { option_row(mut menu,"add-project",id,"plus","New project") }
+            option_row(mut menu,"collapse",id,if folded { "right" } else { "down" },if folded { "Expand group" } else { "Collapse group" })
+            pin_option(s,mut menu,id)
+            if edit {
+                option_row(mut menu,"rename-group",id,"edit","Rename group")
+                option_row(mut menu,"form-group",0,"group","New group")
+                if s.db.groups.len()>1 { option_row(mut menu,"remove-group",id,"trash","Delete group…",true,true) }
+            }
+        }
+        "project" => {
+            let .Some(i)=agency.find_project(s.db,id) else { return }
+            let p=s.db.projects[i]
+            if p.archived { return }
+            menu.heading=p.name.clone()
+            option_row(mut menu,"visit",id,"chat","Open chat")
+            option_row(mut menu,"project-board",id,"board","Open board")
+            option_row(mut menu,"project-files",id,"document","Project files")
+            option_row(mut menu,"project-team",id,"team","View team")
+            option_row(mut menu,"project-memory",id,"memory","Project memory")
+            if edit {
+                option_row(mut menu,"new-channel",id,"plus","Add channel",true)
+                option_row(mut menu,"form-project",id,"edit","Edit project")
+                option_row(mut menu,"move-project",id,"group","Move to group…")
+                pin_option(s,mut menu,id)
+                option_row(mut menu,"archive-project",id,"archive","Archive project…",true)
+            }
+        }
+        "directs" => {
+            menu.heading="Direct chats"
+            if edit {
+                option_row(mut menu,"form-chat",0,"plus","New direct chat")
+                for r in s.db.rooms {
+                    if r.project==s.project && r.direct!=0 && r.archived { option_row(mut menu,"form-closed-chats",0,"archive","Closed chats");break }
+                }
+            }
+            option_row(mut menu,"team",0,"team","View team")
+        }
+        "room" => {
+            let .Some(i)=agency.find_room(s.db,id) else { return }
+            let r=s.db.rooms[i]
+            if r.archived || r.project!=s.project { return }
+            menu.heading=r.name.clone()
+            option_row(mut menu,"open",id,"chat","Open chat")
+            option_row(mut menu,"room-tasks",id,"board","Tasks in this chat")
+            option_row(mut menu,"room-files",id,"document","Files in this chat")
+            if edit {
+                if r.direct!=0 { option_row(mut menu,"form-agent",r.direct,"person","Agent profile") }
+                pin_option(s,mut menu,id)
+                option_row(mut menu,"rename-room",id,"edit",if r.direct==0 { "Rename channel" } else { "Rename chat" })
+                if r.direct==0 { option_row(mut menu,"archive-channel",id,"archive","Archive channel…",true) }
+                else { option_row(mut menu,"close-chat",id,"close","Close chat",true) }
+            }
+        }
+        "department" => {
+            menu.heading=dept_name(s.db,id)
+            if edit {
+                option_row(mut menu,"hire",id,"plus","Add agent")
+                option_row(mut menu,"form-department",0,"group","New department")
+                if id!=0 {
+                    option_row(mut menu,"rename-department",id,"edit","Rename department")
+                    option_row(mut menu,"form-delete-department",id,"trash","Delete department…",true,true)
+                }
+            }
+        }
+        "agent" => {
+            let .Some(i)=agency.find_agent(s.db,id) else { return }
+            let a=s.db.agents[i]
+            if a.project!=s.project { return }
+            menu.heading=a.name.clone()
+            if edit && a.active { option_row(mut menu,"form-chat",id,"chat","New direct chat") }
+            if edit { option_row(mut menu,"form-agent",id,"edit","Edit agent") }
+            option_row(mut menu,"agent-tasks",id,"board","View tasks")
+        }
+        "post" => {
+            for p in s.db.posts {
+                if p.id!=id || p.room!=s.room { continue }
+                menu.heading=if p.agent==0 { "Your message" } else { agency.name_of(s.db,p.agent) }
+                if !p.body.is_empty() {
+                    option_row(mut menu,"copy",id,"copy","Copy message")
+                    option_row(mut menu,"read-post",id,"expand","Read full message")
+                }
+                let task=agency.task_for_post(s.db,p)
+                if task!=0 { option_row(mut menu,"inspect-task",task,"board","View task #$task") }
+                if p.mission!=0 { option_row(mut menu,"run",p.mission,"project","View run #${p.mission}") }
+                break
+            }
+        }
+        "run" => {
+            let .Some(i)=agency.find_mission(s.db,id) else { return }
+            let m=s.db.missions[i]
+            menu.heading="Run #$id"
+            option_row(mut menu,"run",id,"board","View run")
+            option_row(mut menu,"read-goal",id,"document","Read brief")
+            if !m.result.is_empty() { option_row(mut menu,"copy-result",id,"copy","Copy result") }
+        }
+        "task" => {
+            if !can_inspect(s,id) { return }
+            let .Some(i)=agency.find_task(s.db,id) else { return }
+            let t=s.db.tasks[i]
+            menu.heading="Task #$id"
+            option_row(mut menu,"inspect-task",id,"panel","Open task")
+            option_row(mut menu,"run",t.mission,"board","View run #${t.mission}")
+            if !t.result.is_empty() {
+                option_row(mut menu,"read-task",id,"document","Read result",true)
+                option_row(mut menu,"copy-task",id,"copy","Copy result")
+            }
+        }
+        "file" => {
+            let .Some(i)=agency.find_artifact(s.db,id) else { return }
+            let f=s.db.artifacts[i]
+            if !can_inspect(s,f.task) { return }
+            menu.heading=f.name.clone()
+            option_row(mut menu,"inspect-file",id,"document","Preview file")
+            option_row(mut menu,"inspect-task",f.task,"board","View task #${f.task}")
+            option_row(mut menu,"file-path",id,"copy","Copy path",true)
+            option_row(mut menu,"file-folder",id,"group","Show in folder")
+        }
+        _ => return
+    }
+    s.menu=move menu
+}
+
+priv fn menu_size(menu:ContextMenu) -> f32 {
+    let h=42.0
+    for item in menu.items { h+=33.0; if item.divider { h+=9.0 } }
+    h
+}
+
+priv fn menu_position(pos:f32,size:f32,screen:f32) -> f32 {
+    let near=if pos+size+8.0<=screen { pos+2.0 } else { pos-size-2.0 }
+    std.num.max<f32>(6.0,std.num.min<f32>(near,screen-size-6.0))
+}
+
+priv fn context_view(menu:ContextMenu,mut v:ui.View<Msg>,width:f32,height:f32) {
+    let w=std.num.min<f32>(228.0,width-12.0)
+    let h=std.num.min<f32>(menu_size(menu),height-12.0)
+    let x=menu_position(menu.x,w,width)
+    let y=menu_position(menu.y,h,height)
+    let layer=v.style(ui.Style {overlay:true,blocks_input:true})
+    v.col("context",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets {left:x,top:y},style:layer}) { mut v =>
+        v.key(.Escape,ui.Mods {},act("dismiss-context"))
+        v.key(.Down,ui.Mods {},act("context-down"))
+        v.key(.Up,ui.Mods {},act("context-up"))
+        v.key(.Enter,ui.Mods {},act("context-enter"))
+        let bg=v.style(ui.Style {bg:.Some(col(0x1c1c1f)),border:.Some(col(0x414146)),border_w:1.0,radius:11.0,overlay:true,blocks_input:true})
+        v.col("popup",ui.Box {w:.Fixed(w),h:.Fixed(h),pad:ui.Insets.all(6.0),style:bg}) { mut v =>
+            v.row("heading",ui.Box {h:.Fixed(30.0),pad:ui.Insets.xy(10.0,0.0),align:.Center}) { mut v =>
+                label(mut v,"title",agency.compact(menu.heading,23),12.0,MUTE,ui.FACE_MEDIUM)
+            }
+            v.scroll("options",ui.Box {h:.Fill}) { mut v =>
+                for i in 0..menu.items.len() {
+                    let item=menu.items[i]
+                    if item.divider {
+                        gap(mut v,"before-$i",4.0)
+                        rule(mut v,"line-$i")
+                        gap(mut v,"after-$i",4.0)
+                    }
+                    let on=menu.keyboard && menu.cursor==i
+                    let st=hover(mut v,if on { SOFT } else { 0 },6.0)
+                    v.row("action-$i",ui.Box {h:.Fixed(33.0),align:.Center,pad:ui.Insets.xy(9.0,0.0),gap:10.0,style:st}) { mut v =>
+                        icon(mut v,"icon",item.glyph,if item.danger { ROSE } else { MUTE })
+                        label(mut v,"title",item.title,13.5,if item.danger { ROSE } else { TEXT })
+                    }
+                    v.on_click(act("context-pick",i))
+                    v.describe_click_label(item.title)
+                }
+            }
+        }
+    }
+    v.on_click(act("dismiss-context"))
+    context_target(mut v,"dismiss")
+}
+
+// Reuse the original actions for opening work, editing agents and reading
+// results. A click outside consumes that click, without changing rooms.
+priv fn tap(mut s:State,key:str,id:u64) {
+    if s.menu.items.is_empty() {
+        if key=="context-chat" { open_context(mut s,"room",s.room,if s.db.settings.sidebar_hidden { 42.0 } else { 205.0 },176.0);return }
+        normal_tap(mut s,key,id)
+        return
+    }
+    let n=s.menu.items.len()
+    if key=="context-up" || key=="context-down" {
+        if !s.menu.keyboard { s.menu.cursor=if key=="context-up" { n-1 } else { 0 } }
+        else if key=="context-up" { s.menu.cursor=(s.menu.cursor+n-1)%n }
+        else { s.menu.cursor=(s.menu.cursor+1)%n }
+        s.menu.keyboard=true
+        return
+    }
+    let i=if key=="context-enter" { s.menu.cursor } else { id }
+    if (key!="context-pick" && key!="context-enter") || i>=n {
+        s.menu=ContextMenu {}
+        return
+    }
+    let item=s.menu.items[i].clone()
+    let title=s.menu.heading.clone()
+    s.menu=ContextMenu {}
+    if !s.form.page.is_empty() || agency.voice_busy(s.voice) { return }
+    s.error=""
+    s.info=""
+    if !context_action(mut s,item.key,item.id,title) { normal_tap(mut s,item.key,item.id) }
+}
+
+priv fn context_board(mut s:State,tab:str,scope:bool,filter:str="") {
+    s.page="board"
+    s.board_room=scope
+    s.board_tab=tab.clone()
+    s.board_filter=filter.clone()
+    s.board_limit=15
+    s.side=Inspector {}
+}
+
+priv fn context_action(mut s:State,key:str,id:u64,name:str) -> bool {
+    match key {
+        "fold-all" | "unfold-all" => {
+            s.collapsed=[]
+            if key=="fold-all" { for g in s.db.groups { s.collapsed.push(g.id) } }
+        }
+        "project-board" | "project-files" | "project-team" | "project-memory" => {
+            if id!=s.project { open_room(mut s,agency.room_for(s.db,id)) }
+            if id!=s.project { return true }
+            if key=="project-team" || key=="project-memory" { let _=visit(mut s,key.replace("project-",""),0) }
+            else { context_board(mut s,if key=="project-board" { "runs" } else { "files" },false) }
+        }
+        "agent-tasks" => context_board(mut s,"tasks",false,"@${agency.name_of(s.db,id)}")
+        "room-tasks" | "room-files" => {
+            if s.room!=id { open_room(mut s,id) }
+            if s.room==id { context_board(mut s,if key=="room-tasks" { "tasks" } else { "files" },true) }
+        }
+        "file-path" | "file-folder" | "copy-task" => { s.req=key.clone();s.req_id=id }
+        "pin" => {
+            if !s.read_only { toggle_id(mut s.db.settings.pins,id);s.rt.dirty=true }
+        }
+        "new-channel" => {
+            if !s.read_only { s.form=Form {page:"channel",parent:id,summary:name.clone()} }
+        }
+        "move-project" => {
+            let .Some(i)=agency.find_project(s.db,id) else { return true }
+            if !s.read_only { s.form=Form {page:"move-project",id,summary:name.clone(),parent:s.db.projects[i].group} }
+        }
+        "rename-group" | "rename-room" | "rename-department" => {
+            if s.read_only { return true }
+            let kind=key.replace("rename-","")
+            let title=if kind=="room" { if agency.find_room(s.db,id) is .Some(i) && s.db.rooms[i].direct!=0 { "chat" } else { "channel" } } else { kind.clone() }
+            s.form=Form {page:"rename",id,kind:move kind,name:name.clone(),summary:move title}
+        }
+        "remove-group" => {
+            if s.read_only { return true }
+            let count:u64=0
+            for p in s.db.projects { if p.group==id { count+=1 } }
+            s.form=Form {page:"remove-group",id,name:name.clone(),limit:count}
+        }
+        "archive-project" | "archive-channel" => {
+            if !s.read_only { s.form=Form {page:key.clone(),id,name:name.clone()} }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn restore_item(mut s:State,key:str,id:u64) {
+    if s.form.page!="archive" || s.read_only { return }
+    let project=key=="restore-project"
+    let out=if project { agency.set_project_archived(mut s.db,id,false) }
+        else { agency.set_channel_archived(mut s.db,id,false) }
+    if !out.error.is_empty() { s.error=out.error.clone();return }
+    s.rt.dirty=true
+    open_room(mut s,if project { agency.room_for(s.db,id) } else { id })
+}
+
+priv fn archive_fields(s:State,mut v:ui.View<Msg>) {
+    paragraph(mut v,"hint","Restore a project or channel to reopen it with its team, history and files.",13.5,MUTE)
+    for p in s.db.projects {
+        let name=agency.compact(p.name,28)
+        if p.archived {
+            v.row("project-${p.id}",ui.Box {align:.Center,gap:10.0}) { mut v =>
+                icon(mut v,"project","project",SUB)
+                v.col("summary",ui.Box {gap:4.0}) { mut v =>
+                    label(mut v,"name",name,14.0,TEXT,ui.FACE_MEDIUM)
+                    for g in s.db.groups { if g.id==p.group { label(mut v,"group","Project  ·  ${agency.compact(g.name,26)}",12.5,MUTE);break } }
+                }
+                button(mut v,"restore","Restore",act("restore-project",p.id))
+            }
+            continue
+        }
+        for r in s.db.rooms {
+            if r.project!=p.id || r.direct!=0 || !r.archived { continue }
+            v.row("channel-${r.id}",ui.Box {align:.Center,gap:10.0}) { mut v =>
+                icon(mut v,"channel","channel",SUB)
+                v.col("summary",ui.Box {gap:4.0}) { mut v =>
+                    label(mut v,"name",agency.compact(r.name,28),14.0,TEXT,ui.FACE_MEDIUM)
+                    label(mut v,"project","Channel  ·  $name",12.5,MUTE)
+                }
+                button(mut v,"restore","Restore",act("restore-channel",r.id))
+            }
+        }
+    }
+}
+
+priv fn remove_group_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    if f.limit==0 {
+        paragraph(mut v,"detail","Delete “${f.name}”? This group is empty.",15.0,SUB)
+        return
+    }
+    let count=if f.limit==1 { "its project" } else { "all ${f.limit} projects" }
+    paragraph(mut v,"detail","Move $count before deleting “${f.name}”. Archived projects move too. Chats, files and teams stay intact.",14.5,SUB)
+    label(mut v,"destination","Move to",13.5,TEXT,ui.FACE_MEDIUM)
+    for g in s.db.groups {
+        if g.id!=f.id { choice(mut v,"to-${g.id}",agency.compact(g.name,32),f.parent==g.id,act("parent",g.id)) }
+    }
+}
+
+priv fn move_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    paragraph(mut v,"hint","Move “${f.summary}” with its team, chats and files.",14.0,SUB)
+    for g in s.db.groups {
+        choice(mut v,"to-${g.id}",agency.compact(g.name,35),f.parent==g.id,act("parent",g.id))
+    }
+    choice(mut v,"new-group","Create a new group",f.parent==0,act("parent"))
+    if f.parent==0 { field(mut v,"name","New group name","e.g. Client work",f.name) }
+}
+
+priv fn finish_context_form(mut s:State,f:Form) {
+    if f.page=="archive-project" && f.id==s.project {
+        let project=agency.first_project(s.db)
+        open_room(mut s,agency.room_for(s.db,project))
+    } else if f.page=="archive-channel" && f.id==s.room {
+        open_room(mut s,agency.room_for(s.db,s.project))
+    }
+    if f.page=="remove-group" {
+        s.collapsed.retain(|g| g!=f.id && g!=f.parent)
+        s.info=if f.limit==0 { "Deleted the empty group." } else { "Moved the projects and deleted the group." }
+    } else if f.page=="move-project" {
+        if agency.find_project(s.db,f.id) is .Some(i) {
+            let group=s.db.projects[i].group
+            s.collapsed.retain(|g| g!=group)
+        }
+        s.info="Project moved."
+    } else if f.page=="archive-channel" || f.page=="archive-project" {
+        s.info="Archived. Restore from Archived items in the sidebar."
+    }
+}
+
+// Return indices so rendering a pinned list never copies project histories.
+priv fn pin_order(ids:Vec<u64>,pins:Vec<u64>,reverse:bool=false) -> Vec<u64> {
+    let first:Vec<u64>=[]
+    let others:Vec<u64>=[]
+    for j in 0..ids.len() {
+        let i=if reverse { ids.len()-1-j } else { j }
+        if selected(pins,ids[i]) { first.push(i) } else { others.push(i) }
+    }
+    for i in others { first.push(i) }
+    move first
+}

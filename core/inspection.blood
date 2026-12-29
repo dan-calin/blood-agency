@@ -1,0 +1,196 @@
+namespace agency
+
+// File numbers are scoped to an existing run. No action can supply an OS
+// path. The task stores only the request and the agent's own working notes.
+@derive(std.Json)
+pub struct FileQuery {
+    pub attachment:u64=0
+    pub entry:str=""
+    pub offset:u64=0
+    pub search:str=""
+}
+
+priv fn safe_member(name:str) -> bool {
+    if name.is_empty() || name.len()>1024 || name.contains("\\") || name.contains(":") { return false }
+    for i in 0..name.len() { if name.byte(i)<32 || name.byte(i)==127 { return false } }
+    for part in name.split("/") {
+        let s=lower(part)
+        if s.is_empty() || s=="." || s==".." || s==".git" || s==".ssh" || s==".aws" ||
+            s.starts_with(".env") || s==".npmrc" || s=="credentials" || s=="id_rsa" || s=="id_ed25519" ||
+            s.ends_with(".pem") || s.ends_with(".key") || s.ends_with(".pfx") || s.ends_with(".p12") { return false }
+    }
+    true
+}
+
+priv fn valid_query(query:FileQuery) -> bool {
+    query.attachment>0 && query.offset<=MAX_FILE && query.search.len()<=160 && !query.search.contains("\u{0}") &&
+        (query.entry.is_empty() || safe_member(query.entry))
+}
+
+priv fn request_inspection(mut db:Store,t:u64,reply:Reply,at:u64) {
+    let query=reply.read
+    let mission=db.tasks[t].mission
+    let number:u64=0
+    let allowed=false
+    for p in db.posts {
+        if p.mission!=mission || p.agent!=0 { continue }
+        for f in p.files {
+            number+=1
+            if number==query.attachment {
+                allowed=query.entry.is_empty() || f.mime=="application/zip"
+                if f.mime.starts_with("image/") && (query.offset!=0 || !query.search.is_empty()) { allowed=false }
+            }
+        }
+    }
+    if !allowed || !valid_query(query) {
+        escalate(mut db,t,"policy","This file request does not match an attachment in this run or requests an unsafe archive entry. Choose another file.",at)
+        return
+    }
+    for previous in db.tasks[t].reads {
+        if previous.attachment==query.attachment && previous.entry==query.entry && previous.offset==query.offset && previous.search==query.search {
+            escalate(mut db,t,"policy","The agent requested the same file section again. Clarify what to inspect next.",at)
+            return
+        }
+    }
+    // The window itself is local. Its next model request counts once.
+    let key=step_digest(std.json.encode(query))
+    let fresh=mark_step(mut db.tasks[t],"attachment/$key")
+    track_progress(mut db,t,fresh,"The same attachment windows keep returning.",at)
+    if db.tasks[t].status=="waiting" { return }
+    if db.tasks[t].reads.len()>=3 { let _=db.tasks[t].reads.try_remove(0) }
+    db.tasks[t].reads.push(query.clone())
+    if !reply.text.trim().is_empty() { db.tasks[t].context.push("\nYour prior notes: ${cut(reply.text,1800)}") }
+    db.tasks[t].status="queued"
+    db.tasks[t].due=at
+}
+
+priv fn text_window(text:str,q:FileQuery,size:u64) -> str {
+    let start=text.floor_char_boundary(std.num.min<u64>(q.offset,text.len()))
+    if !q.search.is_empty() {
+        let .Ok(hit)=try std.text.find_from(text,q.search,start) else { return "No exact text match at or after byte $start." }
+        start=if hit>400 { text.floor_char_boundary(hit-400) } else { 0 }
+    }
+    let end=text.floor_char_boundary(std.num.min<u64>(text.len(),start+size))
+    let position="Bytes $start to $end of ${text.len()}"
+    if end<text.len() { position.push(" (next offset $end)") }
+    "$position\n${text[start..end]}"
+}
+
+// A real byte range and a printable view, including non-text bytes. No
+// binary execution, temporary extraction, or invented semantic decoding.
+priv fn bytes_window(data:[u8],offset:u64,total:u64) -> str {
+    let n=std.num.min<u64>(data.len,2048)
+    let end=offset+n
+    let report="Binary bytes $offset to $end of $total"
+    if end<total { report.push(" (next offset $end)") }
+    let pos:u64=0
+    while pos<n {
+        let stop=std.num.min<u64>(pos+24,n)
+        let part=data[pos..stop]
+        let ascii=std.bytes.Bytes.new()
+        for i in 0..part.len {
+            let b=part[i]
+            ascii.push_byte(if b>=32 && b<127 { b } else { '.' })
+        }
+        let printable=ascii.to_str() ?? ""
+        report.push("\n${offset+pos}  ${std.enc.hex_str(part)}  $printable")
+        pos=stop
+    }
+    move report
+}
+
+priv fn zip_limits() -> zip.Options {
+    zip.Options {max_entries:100000,max_archive_bytes:MAX_FILE,max_entry_bytes:MAX_FILE,
+        max_inflated_bytes:MAX_FILE*8,max_inflate_bytes:MAX_TEXT}
+}
+
+priv fn inspect_zip(data:[u8],query:FileQuery) -> str {
+    let caps=zip_limits()
+    let .Ok(archive)=try zip.Archive.from_bytes_with(data,caps) else {
+        return "Cannot read the ZIP directory. Check for encryption, corruption, unsupported compression or excessive expansion."
+    }
+    if query.entry.is_empty() {
+        let entries=archive.entries()
+        let report="ZIP directory · ${entries.len} entries. Only safe file names are listed."
+        let needle=lower(query.search)
+        let i=std.num.min<u64>(query.offset,entries.len)
+        while i<entries.len {
+            let e=entries[i]
+            if report.len()>10500 {
+                report.push("\nMore entries available. Next directory offset $i.")
+                break
+            }
+            i+=1
+            if !safe_member(e.path) || (!needle.is_empty() && !lower(e.path).contains(needle)) { continue }
+            report.push("\n${e.path}  ·  ${e.uncompressed_size} bytes")
+        }
+        return move report
+    }
+    if !safe_member(query.entry) { return "Unsupported archive entry." }
+    let .Some(index)=archive.find(query.entry) else { return "No such ZIP entry. Use an exact member name from the directory." }
+    let entries=archive.entries()
+    if entries[index].uncompressed_size>MAX_TEXT { return "This member expands past 20 MB. Attach that file separately to inspect its bytes." }
+    let .Ok(part)=try archive.bytes_at(index,caps) else { return "This entry could not be verified or decompressed." }
+    if (try std.text.from_utf8_slice(part)) is .Ok(value) && !value.contains("\u{0}") {
+        let excerpt=text_window(value,query,20000)
+        if secret_like(excerpt) { return "This ZIP excerpt may contain credentials. Request a sanitized source file." }
+        return move excerpt
+    }
+    binary_report(part,query)
+}
+
+priv fn binary_report(data:[u8],query:FileQuery) -> str {
+    let start=std.num.min<u64>(data.len,query.offset)
+    if !query.search.is_empty() {
+        start=std.bytes.find(data,start,data.len,std.bytes.of_str(query.search))
+        if start==data.len { return "No exact byte match at or after byte ${query.offset}." }
+    }
+    bytes_window(data[start..data.len],start,data.len)
+}
+
+pub fn file_report(file:Attachment,data:[u8],query:FileQuery) -> str {
+    if file.mime=="application/zip" { return inspect_zip(data,query) }
+    if file.mime=="text/plain" {
+        let .Ok(value)=try std.text.from_utf8_slice(data) else { return "This file is not valid UTF-8." }
+        return text_window(value,query,32000)
+    }
+    binary_report(data,query)
+}
+
+pub fn saved_report(home:str,file:Attachment,query:FileQuery) -> str needs {std.sys.Fs} {
+    if file.mime=="application/octet-stream" {
+        if query.offset>=file.size { return "The offset is past the end of the file." }
+        let first:u64=0
+        let view=std.bytes.Bytes.new()
+        let path=attachment_path(home,file)
+        let n=std.num.min<u64>(2048,file.size-query.offset)
+        if path.is_empty() || scan_file(path,file.size,mut view,query.offset,n,query.search,mut first)!=file.digest { return "" }
+        if first==file.size { return "No exact byte match at or after byte ${query.offset}." }
+        return bytes_window(view.view_of(),first,file.size)
+    }
+    let data=attachment_data(home,file)
+    if data.is_empty() { return "" }
+    file_report(file,data,query)
+}
+
+
+pub fn picked_data(item:Picked) -> Vec<u8> needs {std.sys.Fs} {
+    if item.source.is_empty() { return item.data.clone() }
+    if !valid_file(item.file) { return [] }
+    let .Ok(bytes)=try std.sys.Fs.read_regular_bounded(item.source,item.file.size) else { return [] }
+    if bytes.len()!=item.file.size || std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=item.file.digest { return [] }
+    bytes.into_vec()
+}
+
+pub fn picked_report(item:Picked) -> str needs {std.sys.Fs} {
+    let file=item.file
+    if !item.source.is_empty() && file.mime=="application/octet-stream" {
+        let data=std.bytes.Bytes.new()
+        if stream_hash(item.source,file.size,mut data,0,std.num.min<u64>(file.size,2048))!=file.digest { return "" }
+        return bytes_window(data.view_of(),0,file.size)
+    }
+    if item.source.is_empty() { return file_report(file,item.data,FileQuery {}) }
+    let data=picked_data(item)
+    if data.is_empty() { return "" }
+    file_report(file,data,FileQuery {})
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "documents"
+    version: "0.5.0"
+    entry: "documents.main"
+    deps: [Dep { name: "xml" }, Dep { name: "zip" }]
+    ffi: Ffi {
+        symbols: ["FPDF_*","FPDFText_*"]
+        windows: Link { libs: ["pdfium"], lib_dirs: ["native"] }
+        linux: Link { libs: ["pdfium"], lib_dirs: ["native"] }
+    }
+}

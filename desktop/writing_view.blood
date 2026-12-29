@@ -1,0 +1,179 @@
+namespace studio
+
+priv fn writing_scroll(mut w:Writing,raw:str,down:bool,steps:u64) -> bool {
+    let before=w.top
+    for _ in 0..steps {
+        if down {
+            let at=w.top
+            for _ in 0..w.rows {
+                let line=writing_line(raw,at,w.columns)
+                if line.end==raw.len() {return before!=w.top}
+                at=line.next
+            }
+            w.top=writing_line(raw,w.top,w.columns).next
+        } else {
+            if w.top==0 {break}
+            w.top=writing_previous(raw,w.top,w.columns)
+        }
+    }
+    before!=w.top
+}
+
+priv fn writing_hit(mut w:Writing,raw:str,x:f32,y:f32,cell:f32,extend:bool,clicks:u32) {
+    let row=std.num.max<f32>(0.0,(y-WRITE_PAD)/WRITE_H).to_u64()
+    if y<0.0 || row>=w.rows {let _=writing_scroll(mut w,raw,y>=0.0,1)}
+    let line=writing_line(raw,w.top,w.columns)
+    for _ in 0..std.num.min<u64>(row,w.rows-1) {
+        if line.end==raw.len() {break}
+        line=writing_line(raw,line.next,w.columns)
+    }
+    let column=std.num.max<f32>(0.0,(x-WRITE_PAD)/cell+0.5).to_u64()
+    let pos=writing_position(raw,line,column)
+    if clicks>=3 {
+        w.anchor=line.start
+        w.caret=line.next
+    } else if clicks==2 && pos<line.end {
+        let (a,b)=ui.edit_run(raw,0,raw.len(),pos)
+        w.anchor=a
+        w.caret=b
+    } else {
+        if !extend {w.anchor=pos}
+        w.caret=pos
+    }
+}
+
+priv fn writing_event(mut s:State,move ev:ui.InputEvent,cols:u64,rows:u64,cell:f32) {
+    if s.form.page.is_empty() {return}
+    prepare_writing(mut s)
+    s.writing.columns=cols
+    s.writing.rows=rows
+    match ev.kind {
+        .Focus => s.writing.focused=true
+        .Blur => {s.writing.focused=false;s.writing.drag=false;s.writing.preedit=""}
+        .Down {button:.Left,clicks} => {
+            s.writing.focused=true
+            s.writing.drag=true
+            writing_hit(mut s.writing,s.form.body,ev.x,ev.y,cell,ev.mods.shift,clicks)
+        }
+        .Move => if s.writing.drag {writing_hit(mut s.writing,s.form.body,ev.x,ev.y,cell,true,0)}
+        .Up {..} | .Cancel => s.writing.drag=false
+        .Wheel {dy,precise,..} => {let _=writing_scroll(mut s.writing,s.form.body,dy>0.0,if precise {1} else {3})}
+        .Key {key,..} => writing_key(mut s,key,ev.mods)
+        .Composing {text,..} => s.writing.preedit=text.clone()
+        .Text {text} => {s.writing.preedit="";writing_insert(mut s,text)}
+        _ => {}
+    }
+}
+
+priv fn writing_clipboard(mut s:State,handle:u64,req:str) needs {ui.WindowHost} {
+    if s.form.page.is_empty() {return}
+    prepare_writing(mut s)
+    if req=="writing-paste" {
+        let text=ui.engine.host_clipboard_read(handle) ?? ""
+        if text.is_empty() {s.error="Copy some text first.";return}
+        writing_insert(mut s,text)
+        return
+    }
+    let lo=std.num.min<u64>(s.writing.anchor,s.writing.caret)
+    let hi=std.num.max<u64>(s.writing.anchor,s.writing.caret)
+    if lo==hi {return}
+    if !ui.engine.host_clipboard_write(handle,s.form.body[lo..hi]) {s.error="Could not copy the selected text.";return}
+    if req=="writing-cut" {writing_insert(mut s,"")}
+}
+
+priv fn writing_reply(move ev:ui.InputEvent,cols:u64,rows:u64,cell:f32,drag:bool,above:bool,below:bool) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down {button:.Left,..} | .Up {button:.Left} | .Focus | .Blur | .Composing {..} | .Text {..} | .Cancel => {}
+        .Key {key,..} => {
+            if key is .Enter && (ev.mods.cmd || ev.mods.ctrl) {return .Pass}
+            if writing_shortcut(key,ev.mods) is .Pass && !(key is .Enter || key is .Space || key is .Up || key is .Down || key is .PageUp || key is .PageDown) {return .Pass}
+        }
+        .Move => if !drag {return .Pass}
+        .Wheel {dy,..} => if dy==0.0 || dy<0.0 && !above || dy>0.0 && !below {return .Pass}
+        _ => return .Pass
+    }
+    .Send(.Write {ev:move ev,cols,rows,cell})
+}
+
+priv fn writing_marks(mut v:ui.View<Msg>,w:Writing,raw:str,lines:Vec<WritingLine>,cell:f32) {
+    let lo=std.num.min<u64>(w.anchor,w.caret)
+    let hi=std.num.max<u64>(w.anchor,w.caret)
+    let mark=panel(mut v,if lo==hi {ROSE} else {0x444071},1.0)
+    v.col("marks",ui.Box {h:.Fill,pad:ui.Insets.all(WRITE_PAD)}) {mut v =>
+        for line in lines {
+            let active=writing_contains(line,w.caret,raw.len())
+            if (lo==hi && active) || (hi>line.start && lo<line.next) {
+                let from=std.num.max<u64>(lo,line.start)
+                let left=writing_column(raw,line.start,from).to_f32()*cell
+                let span=writing_column(raw,from,std.num.min<u64>(hi,line.end)).to_f32()*cell
+                if hi>=line.next && line.next>line.end {span+=cell}
+                v.row("select-${line.start}",ui.Box {h:.Fixed(WRITE_H),align:.Center}) {mut v =>
+                    v.spacer("indent",.Fixed(left),.Fixed(1.0))
+                    v.rect("range",ui.Box {w:.Fixed(std.num.max<f32>(span,2.0)),h:.Fixed(20.0),style:mark})
+                    if active && !w.preedit.is_empty() {label(mut v,"ime",w.preedit,14.0,ROSE)}
+                }
+            } else {gap(mut v,"skip-${line.start}",WRITE_H)}
+        }
+    }
+}
+
+priv fn writing_field(s:State,mut v:ui.View<Msg>,title:str,hint:str,rows:u64) {
+    let f=s.form
+    let outer=if f.page=="draft" {765.0} else if f.page=="agent" || f.page=="project" && f.id==0 {610.0} else {548.0}
+    let font=ui.Font {line_height:WRITE_H,..ui.Font.sized(14.0,ui.FACE_MONO)}
+    let measured=v.measure_text("1234567890",font)/10.0
+    let cell=if measured>=4.0 && measured<=20.0 {measured} else {8.4}
+    let cols=((outer-48.0-2.0*WRITE_PAD-12.0)/cell).to_u64()
+    let height=WRITE_H*rows.to_f32()+2.0*WRITE_PAD
+    let live=writing_active(s)
+    let top=if live {s.writing.top} else {0u64}
+    let focused=live && s.writing.focused
+    let lines:Vec<WritingLine>=[]
+    let at=top
+    let below=for _ in 0..rows {
+        let line=writing_line(f.body,at,cols)
+        lines.push(line)
+        if line.end==f.body.len() {break false}
+        at=line.next
+    } else {true}
+    let edge=if focused {ROSE} else {INPUT_EDGE}
+    let box=v.style(ui.Style {bg:.Some(col(BG)),border:.Some(col(edge)),border_w:1.0,radius:7.0,hover_border:.Some(col(if focused {ROSE} else {0x898994}))})
+    v.col("field-body",ui.Box {gap:6.0}) {mut v =>
+        v.row("caption",ui.Box {align:.Center}) {mut v =>
+            label(mut v,"label",title,13.0,SUB,ui.FACE_MEDIUM)
+            v.space()
+            let limit=writing_limit(f.page)
+            if f.body.len()>limit {
+                label(mut v,"size","${f.body.len()} / $limit bytes",12.0,ROSE)
+            } else if top>0 || below {
+                label(mut v,"more",if top==0 {"Scroll down"} else if below {"Scroll up or down"} else {"Scroll up"},12.0,MUTE)
+            } else if focused { label(mut v,"hint","Enter for a new line",12.0,MUTE) }
+        }
+        v.stack("input",ui.Box {h:.Fixed(height),style:box}) {mut v =>
+            if focused {writing_marks(mut v,s.writing,f.body,lines,cell)}
+            v.col("lines",ui.Box {h:.Fill,pad:ui.Insets.all(WRITE_PAD)}) {mut v =>
+                for line in lines {
+                    v.row("row-${line.start}",ui.Box {h:.Fixed(WRITE_H),align:.Center}) {mut v =>
+                        if f.body.is_empty() {label(mut v,"hint",hint,14.0,MUTE);v.decorative()}
+                        else if line.start<line.end {
+                            let part=review_text(f.body[line.start..line.end].clone())
+                            label(mut v,"text",part,14.0,TEXT,ui.FACE_MONO)
+                            v.decorative()
+                        }
+                    }
+                }
+            }
+            // Keep a single focusable, named multi-line field for host
+            // accessibility. Its default button fill would hide our marks.
+            let clear=ui.Color.from_rgb(0,0.0)
+            let face=v.style(ui.Style {font,color:.Some(clear),bg:.Some(clear),pressed_bg:.Some(clear),hover_bg:.Some(clear),pad:ui.Insets.all(WRITE_PAD)})
+            let rev=if live {s.writing.doc.rev()} else {0u64}
+            let window=f.body.len()>65536
+            let from=if window {top} else {0u64}
+            let end=if window && below {at} else {f.body.len()}
+            let selection=if !window && live {ui.FieldSelection {anchor:s.writing.anchor,caret:s.writing.caret}} else {ui.FieldSelection {}}
+            v.platform_field_with_hint("body",title,"",f.body[from..end],selection,rev,true,ui.FieldSpec {h:.Fill,style:face})
+            v.on_input(|move ev| writing_reply(move ev,cols,rows,cell,live && s.writing.drag,top>0,below))
+        }
+    }
+}

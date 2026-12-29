@@ -1,0 +1,212 @@
+namespace agency
+
+// Git is always invoked with an argument vector. The model cannot choose a command,
+// repository, test runner, output path, branch, remote or environment variable.
+priv fn tool_env() -> Vec<str> needs { std.sys.Env } {
+    let entries:Vec<str> = []
+    for key in ["PATH","SystemRoot","SystemDrive","WINDIR","COMSPEC","PATHEXT","TEMP","TMP","TMPDIR","LANG","LC_ALL","USERPROFILE","HOME","LOCALAPPDATA","APPDATA","INCLUDE","LIB","BLOOD_CC"] {
+        let value=std.sys.Env.var(key) ?? ""
+        if !value.is_empty() { entries.push("$key=$value") }
+    }
+    entries.push("GIT_CONFIG_NOSYSTEM=1")
+    entries.push(if std.os.target() is .Windows { "GIT_CONFIG_GLOBAL=NUL" } else { "GIT_CONFIG_GLOBAL=/dev/null" })
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries.push("GIT_ALLOW_PROTOCOL=file")
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("NO_COLOR=1")
+    move entries
+}
+
+priv fn git_launch(stage: str, dir: str, move extra: Vec<str>) -> Launch needs { std.sys.Env,std.sys.Fs } {
+    let git=locate("git")
+    if git.is_empty() { return blocked("Install Git to work in an isolated copy.") }
+    let args:Vec<str> = ["--no-pager","-c","core.hooksPath=/dev/null","-c","core.symlinks=false",
+        "-c","core.autocrlf=false","-c","core.fsmonitor=false","-c","commit.gpgsign=false"]
+    for arg in move extra { args.push(move arg) }
+    let cmd=command(git,dir,move args,if stage=="repo-clone" { 120 } else { 35 })
+    cmd.env=.Some(tool_env())
+    Launch { command:move cmd,kind:stage.clone() }
+}
+
+priv fn suite_launch(cwd: str, profile: str) -> Launch needs { std.sys.Env,std.sys.Fs } {
+    let tool=locate(profile)
+    if tool.is_empty() { return blocked("The configured $profile test runner was not found.") }
+    let args:Vec<str> = if profile=="node" {
+        ["--permission","--allow-fs-read=$cwd","--allow-fs-write=$cwd","--test-isolation=none","--test-reporter=tap","--test"]
+    } else { ["test","--dev"] }
+    let cmd=command(tool,cwd,move args,180)
+    cmd.env=.Some(tool_env())
+    Launch { command:move cmd,kind:"repo-test" }
+}
+
+priv fn repo_start(db: Store, task: Task, home: str) -> Launch needs { std.sys.Env,std.sys.Fs } {
+    let .Some(m)=find_mission(db,task.mission) else { return blocked("Run not found.") }
+    let run=db.missions[m]
+    if !can_use_repo(db,run,task.agent) { return blocked("Project repository permissions changed. Stop here or start a new run.") }
+    let cwd=repo_path(home,run,task)
+    if cwd.is_empty() { return blocked("Invalid checkout location.") }
+    if !run.checkout.is_empty() {
+        if !repo_exists(cwd) { return blocked("The saved Git copy is missing. Start a new run.") }
+        return git_launch("repo-head",cwd,["rev-parse","--verify","HEAD"])
+    }
+    if !repo_exists(run.repository) { return blocked("The configured repository is unavailable. Select a local repository with a .git directory and a commit.") }
+    if std.sys.Fs.exists(cwd) ?? true { return blocked("The copy destination is already in use.") }
+    let parent=workdir(home,task.mission,task.id)
+    git_launch("repo-clone",parent,["clone","--quiet","--no-hardlinks","--no-local","--no-tags",
+        "--no-recurse-submodules","--single-branch","--depth=1","--",run.repository.clone(),cwd.clone()])
+}
+
+priv fn git_object_id(value: str) -> bool {
+    if value.len()!=40 && value.len()!=64 { return false }
+    for i in 0..value.len() {
+        let b=value.byte(i)
+        if !(b>='0' && b<='9' || b>='a' && b<='f') { return false }
+    }
+    true
+}
+
+priv fn repo_diff(cwd: str) -> Launch needs { std.sys.Env,std.sys.Fs } {
+    git_launch("repo-diff",cwd,["diff","--cached","--no-color","--no-ext-diff","--no-textconv","--binary","--full-index","HEAD","--"])
+}
+
+// Node 24 defaults to the spec reporter, even for a pipe in some builds.
+priv fn node_passed(output: str) -> bool {
+    let passed:u64=0
+    for line in output.lines() {
+        if line.starts_with("# pass ") { passed=number(line[7..line.len()].trim()) }
+    }
+    passed>0
+}
+
+test "the pinned Node TAP reporter must confirm a nonzero pass count" {
+    assert node_passed("TAP version 13\n# tests 2\r\n# pass 2\r\n")
+    assert !node_passed("# tests 1\n# pass 0\n# skipped 1\n")
+    assert !node_passed("# pass 10\n# pass 0\n")
+    assert !node_passed("other output")
+}
+
+priv fn repo_stage(mut db: Store, home: str, i: u64, kind: str, status: u64, stdout: str, stderr: str) -> Launch
+    needs { std.sys.Env,std.sys.Fs } {
+    let task=db.tasks[i].clone()
+    let .Some(m)=find_mission(db,task.mission) else { return blocked("Unknown run.") }
+    let run=db.missions[m].clone()
+    if !can_use_repo(db,run,task.agent) { return blocked("The repository permission was revoked.") }
+    let cwd=repo_path(home,run,task)
+    if cwd.is_empty() { return blocked("Repository location could not be resolved.") }
+    let difference=status==1 && (kind=="repo-index" || kind=="repo-after")
+    if status!=0 && !difference && kind!="repo-check" && kind!="repo-test" {
+        return blocked("Git could not complete $kind (exit $status). Check the committed repository, permissions and disk space.")
+    }
+    if !repo_exists(cwd) { return blocked("The isolated Git copy is unavailable.") }
+    if kind=="repo-clone" {
+        return git_launch("repo-disconnect",cwd,["remote","remove","origin"])
+    }
+    if kind=="repo-disconnect" { return git_launch("repo-head",cwd,["rev-parse","--verify","HEAD"]) }
+    if kind=="repo-head" {
+        let commit=stdout.trim()
+        if !git_object_id(commit) { return blocked("The Git copy has no committed starting point.") }
+        if run.checkout.is_empty() {
+            db.missions[m].checkout=copy_name(task)
+            db.missions[m].base=commit.clone()
+        } else if run.base!=commit { return blocked("The copy’s starting revision changed. Start a new run.") }
+        if task.kind=="inspect" { return git_launch("repo-files",cwd,["ls-files"]) }
+        if task.kind!="change" { return blocked("Unsupported repository action.") }
+        let error=copy_write(cwd,task)
+        if !error.is_empty() { return blocked(error) }
+        let args:Vec<str> = ["add","--"]
+        for file in task.changes { args.push(file.name.clone()) }
+        return git_launch("repo-add",cwd,move args)
+    }
+    if kind=="repo-files" {
+        let returned:Vec<str>=[]
+        let content=copy_read(cwd,task.paths,stdout,mut returned)
+        db.tasks[i].read_paths=move returned
+        return Launch { kind:"repo-done",input:move content }
+    }
+    if kind=="repo-add" { return git_launch("repo-entries",cwd,["ls-files","-z"]) }
+    if kind=="repo-entries" {
+        db.tasks[i].web_entry=choose_html(stdout.split("\u{0}"))
+        return git_launch("repo-check",cwd,["diff","--cached","--check","--no-ext-diff","HEAD","--"])
+    }
+    // Record the precise staged tree, then compare both index and worktree
+    // after tests. A successful test exit alone cannot certify the submitted patch.
+    if kind=="repo-tree" {
+        let tree=stdout.trim()
+        if !git_object_id(tree) { return blocked("Cannot identify the staged Git tree.") }
+        db.tasks[i].test_tree=move tree
+        if run.checks=="git" { return repo_diff(cwd) }
+        return suite_launch(cwd,run.checks)
+    }
+    if kind=="repo-revision" {
+        if stdout.trim()!=run.base {
+            db.missions[m].verification="Failed · Tests changed the starting revision"
+            return Launch {kind:"repo-done",input:"Failed · Tests changed the starting revision. No patch was exported. Start a fresh run."}
+        }
+        if !git_object_id(task.test_tree) { return blocked("The staged comparison is missing.") }
+        return git_launch("repo-index",cwd,["diff","--cached","--quiet","--no-ext-diff","--no-textconv",task.test_tree.clone(),"--"])
+    }
+    if kind=="repo-index" {
+        if difference {
+            db.missions[m].verification="Failed · Tests changed the staging area"
+            return Launch {kind:"repo-done",input:"Failed · Tests changed the staging area. No patch was exported. Start a fresh run."}
+        }
+        if !git_object_id(task.test_tree) { return blocked("The staged comparison is missing.") }
+        return git_launch("repo-after",cwd,["diff","--quiet","--no-ext-diff","--no-textconv",task.test_tree.clone(),"--"])
+    }
+    if kind=="repo-after" {
+        if difference {
+            db.missions[m].verification="Failed · Tests changed tracked files"
+            db.tasks[i].context="Failed · Tests changed tracked files. Restore and verify the affected files before delivery."
+        } else {
+            db.missions[m].verification=task.context.lines()[0].clone()
+        }
+        return repo_diff(cwd)
+    }
+    if kind=="repo-check" || kind=="repo-test" {
+        let name=if kind=="repo-check" { "Git diff check" } else if run.checks=="node" { "Node tests" } else { "Blood tests" }
+        let summary=if status==0 { "Passed · $name" } else { "Failed · $name (exit $status)" }
+        if kind=="repo-test" && status==0 && ((run.checks=="node" && !node_passed(stdout)) || (run.checks=="blood" && (stdout.contains("picked=0 ") || stdout.contains("passed=0 ")))) {
+            summary="Failed · No tests discovered"
+        }
+        let details=tail_text("$stdout\n$stderr",2800).trim()
+        if secret_like(details) { details="[Sensitive test output withheld]" }
+        db.missions[m].verification=summary.clone()
+        db.tasks[i].context="$summary\n$details"
+        if kind=="repo-check" && status==0 {
+            if run.checks!="git" { db.missions[m].verification="Running tests" }
+            return git_launch("repo-tree",cwd,["write-tree"])
+        }
+        if kind=="repo-test" {
+            db.missions[m].verification="Verifying Git snapshot"
+            return git_launch("repo-revision",cwd,["rev-parse","--verify","HEAD"])
+        }
+        return repo_diff(cwd)
+    }
+    if kind=="repo-diff" {
+        if stdout.trim().is_empty() {
+            let note="No staged changes relative to HEAD. Inspect the current files before claiming a change."
+            if !run.verification.starts_with("Failed") { db.missions[m].verification="No changes · ${run.verification}" }
+            return Launch { kind:"repo-done",input:"$note\n${db.tasks[i].context}" }
+        }
+        if stdout.len()>600000 || secret_like(stdout) { return blocked("The patch is too large or may contain credentials. Inspect the copy locally.") }
+        let id=take_id(mut db)
+        let name="run-${run.id}.patch"
+        let check=db.missions[m].verification.clone()
+        db.artifacts.push(Artifact { id,task:task.id,name:name.clone(),body:stdout.clone(),verified:move check })
+        let receipt="Isolated Git copy updated. Original unchanged. Patch $name based on ${cut(run.base,12)}.\n${db.tasks[i].context}"
+        return Launch { kind:"repo-done",input:move receipt }
+    }
+    blocked("Unexpected repository step.")
+}
+
+priv fn advance_repo(mut db: Store, home: str, mut next: Vec<Flight>, task: u64, attempt: u64,
+    kind: str, status: u64, stdout: str, stderr: str, at: u64) needs { std.sys.Env,std.sys.Fs,std.sys.Process } {
+    let .Some(i)=find_task(db,task) else { return }
+    let step=repo_stage(mut db,home,i,kind,status,stdout,stderr)
+    if step.kind=="repo-done" {
+        receive(mut db,task,attempt,Reply { text:step.input.clone() },at)
+        return
+    }
+    let error=begin_request(mut next,step,task,attempt,at)
+    if !error.is_empty() { fail_task(mut db,task,error,false,at) }
+}

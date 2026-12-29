@@ -1,0 +1,52 @@
+namespace agency
+
+test "new projects inherit the configured provider and individual overrides stay local" {
+    let db=agency_store()
+    assert set_option(mut db,"default","3").error.is_empty()
+    let project=project_edit(mut db,0,10,"Local team","","mixed")
+    assert project.error.is_empty()
+    let member:u64=0
+    let count:u64=0
+    for i in 0..db.agents.len() {
+        if db.agents[i].project!=project.id { continue }
+        assert db.agents[i].provider==3
+        count+=1
+        member=i
+    }
+    assert count==5
+    let person=db.agents[member].clone()
+    person.provider=2
+    assert agent_edit(mut db,move person).error.is_empty()
+    assert set_option(mut db,"default","1").error.is_empty()
+    assert db.agents[member].provider==2
+    assert db.agents[member-1].provider==3
+    assert db.agents[0].provider==1
+}
+
+test "only the lead reviews specialist work and failed technical evidence blocks a false success" {
+    let db=agency_store()
+    let parent=begin_fixture(mut db)
+    receive(mut db,parent,1,Reply { action:"delegate",tasks:[Assignment { target:104,task:"Check the fix" }] },1020)
+    let dev=claim(mut db,1030)
+    db.missions[0].verification="Failed · Node tests (exit 1)"
+    receive(mut db,dev,1,Reply { text:"Something went wrong." },1040)
+    assert claim(mut db,1050)==parent
+    assert db.tasks[0].kind=="review" && db.tasks.len()==2
+    receive(mut db,parent,2,Reply { text:"It passed." },1060)
+    assert db.missions[0].status=="waiting" && db.missions[0].result.is_empty()
+    assert db.inbox[0].kind=="verification"
+    assert db.missions[0].used==3 && db.tasks.len()==2
+}
+
+test "technical checks and the lead finish without a separate model call" {
+    let db=agency_store()
+    let parent=begin_fixture(mut db)
+    receive(mut db,parent,1,Reply { action:"delegate",tasks:[Assignment { target:104,task:"Check the fix" }] },1020)
+    let dev=claim(mut db,1030)
+    db.missions[0].verification="Passed · Blood tests"
+    receive(mut db,dev,1,Reply { text:"Verified." },1040)
+    assert claim(mut db,1050)==parent
+    receive(mut db,parent,2,Reply { text:"Patch ready." },1060)
+    assert db.missions[0].status=="done" && db.tasks.len()==2
+    assert db.missions[0].used==3 && claim(mut db,1070)==0
+}

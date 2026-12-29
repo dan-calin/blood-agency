@@ -1,0 +1,145 @@
+namespace agency
+
+// Track observations on the task requesting the work. Parallel agents have
+// independent histories. A checkpoint includes the bounded history, so a
+// process restart cannot buy another series of identical requests.
+priv fn reset_progress(mut task:Task) {
+    task.seen_steps.clear()
+    task.batch_fresh=false
+    task.stalled=0
+    task.failed_checks=0
+    task.web_failures=0
+}
+
+priv fn mark_step(mut task:Task,key:str) -> bool {
+    if task.seen_steps.contains(key) { return false }
+    if task.seen_steps.len()>=96 { let _=task.seen_steps.try_remove(0) }
+    task.seen_steps.push(key.clone())
+    true
+}
+
+priv fn step_digest(text:str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn progress_alert(mut db:Store,t:u64,what:str,stop:bool,at:u64) {
+    let id=db.tasks[t].id
+    let mission=db.tasks[t].mission
+    let agent=db.tasks[t].agent
+    let name=name_of(db,agent)
+    if stop {
+        escalate(mut db,t,"loop","Loop protection paused $name. $what Your work is saved. Give a different next step to continue, or stop this run.",at)
+    } else {
+        let room=task_room(db,id)
+        post(mut db,room,mission,0,agent,"system","Loop protection · $what $name was asked to change approach.",at,id)
+    }
+}
+
+priv fn track_progress(mut db:Store,t:u64,fresh:bool,what:str,at:u64) {
+    if fresh { db.tasks[t].stalled=0;return }
+    db.tasks[t].stalled+=1
+    let count=db.tasks[t].stalled
+    if count==2 || count>=4 { progress_alert(mut db,t,what,count>=4,at) }
+}
+
+// A new tested tree invalidates read observations. Keep tree identities to
+// catch no-op writes and A → B → A cycles, even when test durations change.
+priv fn observe_child(mut db:Store,p:u64,child:u64,outstanding:bool,at:u64) {
+    let kind=db.tasks[child].kind.clone()
+    let fresh=false
+    let what="The same evidence keeps coming back."
+    if kind=="inspect" {
+        let requested=db.tasks[child].paths.len()
+        if requested==0 {
+            fresh=mark_step(mut db.tasks[p],"list")
+        } else {
+            let paths=db.tasks[child].read_paths.clone()
+            for path in paths {
+                // A narrower read can reveal material truncated in a batch.
+                if mark_step(mut db.tasks[p],"file/$path") { fresh=true }
+                if requested==1 && mark_step(mut db.tasks[p],"single/$path") { fresh=true }
+            }
+        }
+        what="Repeated Git reads returned no new files."
+    } else if kind=="change" {
+        let tree=db.tasks[child].test_tree.clone()
+        let key=if tree.is_empty() { step_digest(std.json.encode(db.tasks[child].changes)) } else { tree.clone() }
+        fresh=mark_step(mut db.tasks[p],"tree/$key")
+        if fresh {
+            let keep:Vec<str>=[]
+            for k in db.tasks[p].seen_steps {
+                if k.starts_with("tree/") { keep.push(k.clone()) }
+            }
+            db.tasks[p].seen_steps=move keep
+        }
+        what="The same Git snapshots keep returning."
+        let m=find_mission(db,db.tasks[p].mission) ?? 0
+        if db.missions[m].verification.starts_with("Failed") {
+            db.tasks[p].failed_checks+=1
+            let failures=db.tasks[p].failed_checks
+            if failures==3 || failures>=6 {
+                progress_alert(mut db,p,"Repository checks failed on $failures consecutive submissions.",failures>=6,at)
+                if failures>=6 { return }
+            }
+        } else { db.tasks[p].failed_checks=0 }
+    } else {
+        let sender=db.tasks[child].agent
+        let key=step_digest(db.tasks[child].result.trim())
+        if kind=="browser" {
+            // Ignore the transport's URL header. A redirect or query string
+            // can change it without adding any information.
+            let text=db.tasks[child].result
+            let header="Source ${db.tasks[child].prompt} (untrusted page excerpt)\n"
+            if text.starts_with(header) { key=step_digest(text[header.len()..text.len()].trim()) }
+            what="Reading these pages produced the same content."
+        } else {
+            let id=db.tasks[child].id
+            for file in db.artifacts {
+                if file.task==id { key.push("/${step_digest(file.name)}/${step_digest(file.body)}") }
+            }
+            if latest_change(db,db.tasks[p].mission) is .Some(c) {
+                if db.tasks[c].parent==id { key.push("/${db.tasks[c].test_tree}") }
+            }
+            key=step_digest(key)
+        }
+        fresh=mark_step(mut db.tasks[p],"$kind/$sender/$key")
+    }
+    // One observation per delegation round. Preserve earlier finishers even
+    // if the slowest specialist has nothing new to report.
+    if outstanding {
+        if fresh { db.tasks[p].batch_fresh=true }
+        return
+    }
+    if db.tasks[p].batch_fresh { fresh=true;db.tasks[p].batch_fresh=false }
+    track_progress(mut db,p,fresh,what,at)
+}
+
+priv fn failed_web_attempt(mut db:Store,i:u64,at:u64) {
+    db.tasks[i].web_failures+=1
+    let failures=db.tasks[i].web_failures
+    if failures==3 || failures>=6 {
+        progress_alert(mut db,i,"The browser check failed $failures times in a row.",failures>=6,at)
+    }
+}
+
+// Re-attach the last durable result even after large file reads have pushed
+// it outside the handoff window. Only use scheduler records for this summary.
+priv fn progress_hint(db:Store,run:Mission,task:Task) -> str {
+    let text=""
+    if run.developer==task.agent && !run.repository.is_empty() {
+        if latest_change(db,run.id) is .Some(c) {
+            let change=db.tasks[c]
+            if change.status=="done" {
+                let paths=compact(std.text.join(change.paths,", "),440)
+                text.push("\nLast Git change #${change.id} touched $paths. Checks: ${run.verification}. ")
+                if !change.web_entry.is_empty() && run.web_checks {
+                    text.push("Web entry ${change.web_entry}. When implementation is complete, return done. This automatically starts outstanding browser checks before handoff. Inspect does not run them. Do not repeat the file list. ")
+                }
+            }
+        }
+    }
+    if task.stalled>=2 || task.failed_checks>=3 || task.web_failures>=3 {
+        text.push("\nLoop protection: change strategy now. Reuse the evidence already received. Make a concrete correction, finish if ready with an honest account of what remains unverified, or ask the owner one precise question. Repeating the same work will pause this task.")
+    }
+    move text
+}

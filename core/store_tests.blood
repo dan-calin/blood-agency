@@ -1,0 +1,70 @@
+namespace agency
+
+test "a cycle or a parent in a different run cannot be resumed, replaced or auto-repaired" {
+    provide { std.sys.MemFs } {
+        let db=agency_store()
+        let root=begin_fixture(mut db)
+        receive(mut db,root,1,Reply {action:"delegate",tasks:[Assignment {target:104,task:"Build"}]},1100)
+        let _=start(mut db,101,102,"persistent","Another brief",1110)
+        assert save_store("state",mut db)
+        let path=store_path("state")
+        let original=std.sys.Fs.read_text(path)?
+        db.tasks[1].parent=db.tasks[1].id
+        assert !valid_store(db)
+        assert !save_store("state",mut db)
+        assert std.sys.Fs.read_text(path)?==original
+        db.tasks[1].parent=db.tasks[2].id
+        assert !valid_store(db)
+        db.tasks[1].parent=root
+        db.tasks[1].mission=db.tasks[2].mission
+        assert !valid_store(db)
+        let broken=std.json.encode(db)
+        std.sys.write_text(path,broken)?
+        assert !read_store("state").error.is_empty()
+        assert std.sys.Fs.read_text(path)?==broken
+    }
+}
+
+test "checkpoints reject invalid limits, missing assignments and unresolved jobs without a decision" {
+    let db=agency_store()
+    let root=begin_fixture(mut db)
+    assert valid_store(db)
+    db.settings.calls=251
+    assert !valid_store(db)
+    db.settings.calls=18
+    db.settings.retries=4
+    assert !valid_store(db)
+    db.settings.retries=1
+    db.settings.default_provider=9999
+    assert !valid_store(db)
+    db.settings.default_provider=1
+    db.missions[0].status="unknown"
+    assert !valid_store(db)
+    db.missions[0].status="active"
+    db.missions[0].used=50
+    assert !valid_store(db)
+    db.missions[0].used=1
+    db.tasks[0].status="waiting"
+    assert !valid_store(db)
+    db.tasks[0].status="running"
+    receive(mut db,root,1,Reply {action:"owner",text:"Which one?"},2000)
+    assert valid_store(db)
+    db.inbox[0].resolved=true
+    assert !valid_store(db)
+}
+
+test "a restored run must have one root and a blocked task needs a live child" {
+    let db=agency_store()
+    let _=start(mut db,101,102,"team","Review",1000)
+    db.tasks[0].status="blocked"
+    assert !valid_store(db)
+    db.tasks[0].status="queued"
+    db.tasks[0].kind="unknown"
+    assert !valid_store(db)
+    db.tasks[0].kind="lead"
+    assert valid_store(db)
+    let second=db.tasks[0].clone()
+    second.id=take_id(mut db)
+    db.tasks.push(move second)
+    assert !valid_store(db)
+}

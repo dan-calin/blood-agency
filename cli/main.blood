@@ -1,0 +1,566 @@
+namespace agencyctl
+
+priv const HELP: str = """
+Blood Agency 0.9 · native terminal client
+
+Get oriented
+  agency tour                   Walk through the app and its commands. No account needed.
+
+Start a workspace
+  agency init                   Set up your local workspace.
+  agency doctor                 Check available providers without calling a model.
+  agency local-models           Ask a running local server for available model IDs.
+  agency local MODEL            Use a local model for your own tasks.
+  agency rooms                  Find your chat ID.
+  agency recipients 101         See who could receive your message and files.
+  agency chat 101               Talk to the team. Sending a message uses its configured providers.
+
+Check work
+  agency runs                   See active and finished runs.
+  agency inbox                  Find decisions waiting for you.
+  agency files                  List the files your team created.
+  agency help all               See all commands, options and usage notes.
+"""
+
+priv const REFERENCE:str="""
+Get oriented
+agency tour [--json]
+Use Enter, b or q in a terminal. Piping prints the full guide without opening your workspace.
+
+Set up your workspace
+agency init | status | doctor | settings | providers | test PROVIDER | test-alert
+agency groups | projects [--archived] | presets | departments | agents | rooms [--closed|--archived] | skills | discover | notes
+agency use PROJECT PROVIDER
+agency group NAME
+agency project GROUP NAME [--preset KEY | --empty] [--brief TEXT]
+agency department PROJECT NAME
+agency delete-department DEPARTMENT [--move-to DEPARTMENT]
+agency close-chat ROOM | reopen-chat ROOM
+agency archive-project PROJECT | restore-project PROJECT
+agency archive-channel ROOM | restore-channel ROOM
+agency rename-group GROUP NAME | rename-room ROOM NAME | rename-department DEPARTMENT NAME
+agency move-project PROJECT GROUP
+
+Connect source code
+agency repo PROJECT ABSOLUTE_PATH --developer AGENT [--checks git|node|blood]
+agency browser-checks PROJECT on|off
+agency visual-review PROJECT REVIEWER_ID [--consent] | visual-review PROJECT off
+  Omit --consent to inspect the destination first. This can send screenshots to an AI provider.
+agency detach PROJECT | checkout RUN
+
+Manage your team and memory
+agency agent PROJECT DEPARTMENT NAME ROLE [--provider ID] [--model MODEL] [--effort LEVEL] [--instructions TEXT]
+             [--summary TEXT] [--skills ID,ID] [--browser]
+agency edit-agent ID [--provider ID] [--model MODEL|default] [--effort LEVEL|default] [--role TITLE] [--instructions TEXT]
+             [--name NAME] [--skills ID,ID] [--web on|off] [--active on|off]
+agency lead AGENT | channel PROJECT NAME | direct AGENT [NAME]
+agency autofill ROLE SUMMARY [--provider ID]
+agency skill NAME FILE.md | note PROJECT TEXT [--topic ID]
+agency topics | links | topic PROJECT NAME [--kind TYPE] | link PROJECT SOURCE LABEL TARGET
+agency recall PROJECT QUERY | accept-note ID | forget ID | unlink ID
+
+Configure providers and limits
+agency local MODEL [--endpoint LOOPBACK_CHAT_URL] [--default]
+agency local-models [--endpoint LOOPBACK_CHAT_URL] [--json]
+  Uses an untouched Studio or creates a separate project. --default also sets the provider for new projects.
+agency provider ID [--model MODEL] [--endpoint URL] [--key-env VARIABLE] [--enabled on|off]
+agency connect NAME MODEL URL [--key-env VARIABLE]
+agency set KEY VALUE
+agency set calls unlimited|1..250  |  agency set minutes unlimited|1..1440
+agency set idle-minutes 1..1440    |  agency set astra-roles on|off
+
+Give your team a task
+agency recipients ROOM [--mode team|direct|persistent] [--agent ID] [--attach FILE] [--json]
+agency chat [ROOM] [--mode team|direct|persistent]
+agency send ROOM TEXT [--mode team|direct|persistent] [--agent ID] [--attach FILE] [--queue]
+agency steer RUN TEXT [--attach FILE] [--queue]
+agency queue | unqueue MESSAGE | retry-queued MESSAGE | steer-queued MESSAGE RUN
+agency transcribe AUDIO_FILE [--language auto|ro|en] [--small|--turbo] [--cpu]
+agency extract DOCUMENT.pdf|FILE.docx
+
+Review progress and results
+agency work | runs | tasks | history ROOM | inbox | brief | files | show RUN
+agency answer DECISION TEXT [--queue] | pause RUN | resume RUN | stop RUN
+For a limit decision, answer extend to apply current limits or unlimited for this Persistent run.
+agency export RUN FILE.md
+agency bundle FILE_ID ABSOLUTE_PATH.zip | open FILE_ID
+
+Quote arguments that contain spaces. Pass - as the message to read standard input.
+Repeat --attach for multiple files. Messages wait in order per chat. --queue saves without starting a worker.
+List commands accept --json. Use BLOOD_AGENCY_HOME for a separate local workspace.
+Run 'agency settings' to see limits and policies. 'test' sends one short live prompt.
+Autofill uses a local template. Adding --provider sends the job title and summary once.
+"""
+
+priv fn arg(args: Vec<str>, i: u64) -> str {
+    if i >= args.len() || args[i].starts_with("--") { return "" }
+    args[i].clone()
+}
+
+priv fn opt(args: Vec<str>, key: str, fallback: str = "") -> str {
+    for i in 0..args.len() {
+        if args[i] == key && i + 1 < args.len() { return args[i + 1].clone() }
+    }
+    fallback.clone()
+}
+
+priv fn by_id(args: Vec<str>, n: u64) -> u64 { agency.number(arg(args, n)) }
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") ?? ()
+}
+
+priv fn error(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Blood Agency: $text")
+    1
+}
+
+priv fn provider_test(p: agency.Provider, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let spec = agency.connection_test(p,home)
+    if !spec.error.is_empty() { return error(spec.error) }
+    let .Ok(output) = try agency.execute(spec) else { return error("Unable to run the provider or its request timed out.") }
+    if output.status is .Code(0) {
+        let text = agency.provider_text(spec.kind, output.stdout)
+        if text.trim()=="AGENCY_OK" { emit("${p.name}: live response verified"); return 0 }
+        return error("A response arrived, but it did not match the connectivity check.")
+    }
+    let code = match output.status { .Code(n) => n.to_u64(), _ => 255u64 }
+    error(agency.failure_message(spec.kind, output.stderr, code))
+}
+
+priv fn read_only(op: str) -> bool {
+    if op=="recipients" { return true }
+    if op == "presets" || op=="queue" || op=="transcribe" || op=="extract" || op=="bundle" || op=="open" { return true }
+    for word in ["status","groups","projects","departments","rooms","agents","providers","doctor","test","test-alert","settings","skills","discover","notes","topics","links","recall","runs","tasks","history","inbox","brief","show","export","files","autofill","checkout"] {
+        if op == word { return true }
+    }
+    false
+}
+
+priv fn read(db: agency.Store, args: Vec<str>, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let op = args[0].clone()
+    let json = args.contains("--json")
+    let id = by_id(args, 1)
+    if op=="recipients" {
+        let picks:Vec<agency.Picked>=[]
+        for i in 2..args.len() {
+            if args[i]!="--attach" { continue }
+            let item=agency.pick_file(args[i+1],agency.bytes_left(picks))
+            let issue=agency.add_pick(mut picks,move item)
+            if !issue.is_empty() { return error(issue) }
+        }
+        return print_sharing(agency.sharing(db,id,agency.number(opt(args,"--agent")),opt(args,"--mode","team"),picks),json)
+    }
+    if op=="extract" {
+        let item=agency.pick_file(arg(args,1))
+        if !item.error.is_empty() { return error(item.error) }
+        if item.file.mime!="text/plain" { return error("Choose a text file, PDF or Word .docx.") }
+        emit(std.text.from_utf8_slice(item.data) ?? "")
+    } else if op=="transcribe" {
+        if args.contains("--small") && args.contains("--turbo") { return error("Choose one model.") }
+        let turbo=args.contains("--turbo") || (db.settings.voice_turbo && !args.contains("--small"))
+        let result=agency.transcribe(arg(args,1),opt(args,"--language",agency.preferred_language(db.settings)),turbo,if db.settings.voice_cpu || args.contains("--cpu") { .Cpu } else { .Auto })
+        if !result.error.is_empty() { return error(result.error) }
+        emit(result.transcript)
+    } else if op == "status" {
+        if json { emit(std.json.encode(db)); return 0 }
+        emit("Blood Agency · ${db.projects.len()} projects · ${db.agents.len()} agents · ${agency.running(db)} running · ${agency.pending(db)} decisions\n$home")
+    } else if op == "brief" {
+        let items=agency.brief(db,agency.now())
+        if json { emit(std.json.encode(items)) } else { emit(agency.brief_markdown(items)) }
+    } else if op == "groups" {
+        if json { emit(std.json.encode(db.groups)); return 0 }
+        for g in db.groups { emit("${g.id}  ${g.name}") }
+    } else if op == "projects" {
+        let archived=args.contains("--archived")
+        let projects:Vec<agency.Project>=[]
+        for p in db.projects {
+            if p.archived!=archived { continue }
+            if json { projects.push(p.clone());continue }
+            let reviewer=agency.visual_reviewer(db,p.id)
+            let visual=if reviewer==0 { "off" } else { agency.visual_destination(db,reviewer) }
+            emit("${p.id}  ${p.name}  group ${p.group} · lead ${p.lead} · room ${agency.room_for(db, p.id)} · visual review $visual")
+        }
+        if json { emit(std.json.encode(projects)) }
+    } else if op == "presets" {
+        let teams: Vec<agency.TeamPreset> = []
+        for key in agency.preset_keys() {
+            let team=agency.team_preset(key)
+            if json { teams.push(move team) }
+            else {
+                let roles: Vec<str> = [team.lead.clone()]
+                for member in team.members { roles.push(member.role.clone()) }
+                emit("$key  ${team.name}  ·  ${std.text.join(roles,", ")}")
+            }
+        }
+        if json { emit(std.json.encode(teams)) }
+    } else if op == "departments" {
+        if json { emit(std.json.encode(db.departments)); return 0 }
+        for d in db.departments { emit("${d.id}  ${d.name} · project ${d.project}") }
+    } else if op == "agents" {
+        if json { emit(std.json.encode(db.agents)); return 0 }
+        for a in db.agents {
+            let active=agency.agent_inference(db,a)
+            let model=if active.model.is_empty() { "default" } else { active.model.clone() }
+            let effort=if active.effort.is_empty() { "default" } else { active.effort.clone() }
+            emit("${a.id}  ${a.name} · ${a.role} · ${agency.provider_name(db, a.provider)} · model $model · effort $effort · project ${a.project} · dept ${a.dept}")
+        }
+    } else if op == "rooms" {
+        let closed = args.contains("--closed")
+        let archived=args.contains("--archived")
+        let rooms: Vec<agency.Room> = []
+        for r in db.rooms {
+            if !agency.project_open(db,r.project) { continue }
+            if archived { if !r.archived || r.direct!=0 { continue } }
+            else if r.archived!=closed || (closed && r.direct==0) { continue }
+            if json { rooms.push(r.clone()); continue }
+            let label = if r.direct == 0 { "team" } else { agency.name_of(db, r.direct) }
+            emit("${r.id}  ${r.name} · $label · project ${r.project}")
+        }
+        if json { emit(std.json.encode(rooms)) }
+    } else if op == "discover" {
+        let found=agency.discover_skills()
+        if json { emit(std.json.encode(found)); return 0 }
+        for item in found { emit("${item.name}  ·  ${item.origin}  ·  ${item.path}") }
+        if found.is_empty() { emit("No local SKILL.md files found in the Agents, Codex or Claude skills folders.") }
+    } else if op == "skills" {
+        if json { emit(std.json.encode(db.skills)); return 0 }
+        for skill in db.skills { emit("${skill.id}  ${skill.name} · ${skill.origin}") }
+    } else if op == "notes" {
+        if json { emit(std.json.encode(db.notes)); return 0 }
+        for note in db.notes { emit("${note.id}  project ${note.project} · ${agency.topic_name(db,note.topic)} · ${note.review} · ${note.body}") }
+    } else if op=="topics" {
+        if json { emit(std.json.encode(db.topics)); return 0 }
+        for item in db.topics { emit("${item.id}  project ${item.project} · ${item.name} · ${item.kind}") }
+    } else if op=="links" {
+        if json { emit(std.json.encode(db.relations)); return 0 }
+        for r in db.relations { emit("${r.id}  project ${r.project} · ${agency.relation_text(db,r)}") }
+    } else if op=="recall" {
+        if agency.find_project(db,id).is_none() { return error("Choose a project.") }
+        let notes=agency.recall(db,id,arg(args,2))
+        if json { emit(std.json.encode(notes)) } else { emit(notes.trim()) }
+    } else if op == "providers" || op == "doctor" {
+        if json { emit(std.json.encode(db.providers)); return 0 }
+        for p in db.providers {
+            let status=agency.available(p)
+            let note=if status=="Configured" { " (not tested)" } else { "" }
+            emit("${p.id}  ${p.name} · $status$note  ${p.model}")
+        }
+        let browser = agency.locate("blood-browser")
+        emit(if browser.is_empty() { "Blood Browser · not installed" } else { "Blood Browser · found" })
+        emit(if agency.voice_ready() { "Local Whisper · found" } else { "Local Whisper · optional voice folder missing" })
+        if op == "doctor" {
+            for tool in ["git","node","blood","curl"] {
+                let status=if agency.locate(tool).is_empty() { "not found" } else { "found" }
+                emit("$tool · $status")
+            }
+            emit("Local store: $home\nTo test a model, run agency test PROVIDER_ID.")
+        }
+    } else if op=="test-alert" {
+        let spec=agency.notification(home,true)
+        if !spec.error.is_empty() { return error(spec.error) }
+        let .Ok(output)=try agency.execute(spec) else { return error("Could not launch the desktop notification service.") }
+        if !(output.status is .Code(0)) { return error("The desktop notification request failed. Check your system settings.") }
+        emit(agency.alert_receipt(output.stdout))
+    } else if op == "test" {
+        let .Some(ix) = agency.find_provider(db, id) else { return error("Specify a provider ID.") }
+        return provider_test(db.providers[ix], home)
+    } else if op == "settings" {
+        emit(std.json.encode_pretty(db.settings))
+        if !json {
+            emit("Persistent  ·  ${agency.persistent_limits(db.settings)}  ·  ${db.settings.idle_minutes} min idle timeout\nLoop protection is always on. Only model attempts count.")
+            emit("set calls|minutes NUMBER|unlimited\nset idle-minutes|parallel|retries|default NUMBER\nset astra-roles|browser|questions|recall|suggestions|delegation|drafts|notifications|webhook|auto-resume|welcome-motion|startup-motion on|off\nset domains host.example,other.example\nset voice-language auto|ro|en\nset voice-model small|turbo\nset voice-device auto|cpu")
+        }
+    } else if op=="queue" {
+        if json { emit(std.json.encode(db.queue));return 0 }
+        for q in db.queue {
+            emit("${q.id}  room ${q.room} · ${agency.name_of(db,q.agent)} · ${q.mode} · ${agency.compact(q.text,90)}")
+            if !q.issue.is_empty() { emit("  ${q.issue}") }
+        }
+        if db.queue.is_empty() { emit("No queued messages.") }
+    } else if op == "runs" {
+        if json { emit(std.json.encode(db.missions)); return 0 }
+        for m in db.missions { emit("${m.id}  ${m.status} · ${m.mode} · ${agency.call_usage(m)} · ${agency.compact(m.goal, 80)}") }
+    } else if op == "tasks" {
+        if json { emit(std.json.encode(db.tasks)); return 0 }
+        for t in db.tasks { emit("${t.id}  ${t.status} · ${agency.name_of(db,t.agent)} · run ${t.mission} · ${agency.compact(t.prompt, 100)}") }
+    } else if op == "history" {
+        if agency.find_room(db, id).is_none() { return error("Specify a room ID.") }
+        let posts: Vec<agency.Post> = []
+        for msg in db.posts {
+            if msg.room == id {
+                if json { posts.push(msg.clone()) }
+                else {
+                    emit("[${msg.kind}] ${agency.name_of(db, msg.agent)}  ${msg.body}")
+                    for f in msg.files { emit("  ${f.name} · ${agency.file_size(f.size)} · ${agency.attachment_path(home,f)}") }
+                }
+            }
+        }
+        if json { emit(std.json.encode(posts)) }
+    } else if op == "inbox" {
+        if json { emit(std.json.encode(db.inbox)); return 0 }
+        for q in db.inbox { if !q.resolved { emit("${q.id}  ${q.kind} · task ${q.task} · ${q.question}") } }
+        if agency.pending(db) == 0 { emit("No decisions waiting.") }
+    } else if op=="bundle" {
+        let dest=arg(args,2)
+        let issue=agency.project_zip(home,db,id,dest)
+        if !issue.is_empty() { return error(issue) }
+        emit(dest)
+    } else if op=="open" {
+        let spec=agency.app_request(home,db,id,"open")
+        if !spec.error.is_empty() { return error(spec.error) }
+        let .Ok(out)=try agency.execute(spec) else { return error("Unable to open the app window.") }
+        if !(out.status is .Code(0)) { return error(agency.cut(out.stdout,400)) }
+    } else if op=="checkout" {
+        let .Some(ix)=agency.find_mission(db,id) else { return error("Specify a run ID.") }
+        let path=agency.checkout_path(home,db.missions[ix])
+        if path.is_empty() { return error("This run has no Git copy yet.") }
+        if json { emit(std.json.encode(path)) } else { emit(path) }
+    } else if op == "files" {
+        if json { emit(std.json.encode(db.artifacts)); return 0 }
+        for a in db.artifacts { emit("${a.id}  ${a.verified} · ${agency.artifact_path(home, db, a)}") }
+    } else if op == "show" || op == "export" {
+        let .Some(ix) = agency.find_mission(db, id) else { return error("Specify a run ID.") }
+        if json { emit(std.json.encode(db.missions[ix])); return 0 }
+        let report = agency.report(db, id)
+        if op == "export" {
+            let path = arg(args, 2)
+            if path.is_empty() || (std.sys.Fs.exists(path) ?? true) { return error("Use a new file path.") }
+            if (try std.sys.write_text(path, report)).is_err() { return error("Cannot write the report.") }
+            emit(path)
+        } else { emit(report) }
+    } else if op == "autofill" {
+        if arg(args, 2).is_empty() { return error("Use autofill ROLE SUMMARY.") }
+        if args.contains("--provider") {
+            let provider=agency.number(opt(args,"--provider"))
+            let .Some(i)=agency.find_provider(db,provider) else { return error("Specify a provider ID.") }
+            let spec=agency.role_request(db.providers[i],arg(args,1),arg(args,2),home)
+            if !spec.error.is_empty() { return error(spec.error) }
+            let .Ok(output)=try agency.execute(spec) else { return error("Could not reach the selected provider.") }
+            let code=match output.status { .Code(n)=>n.to_u64(), _=>255u64 }
+            if code!=0 { return error(agency.failure_message(spec.kind,output.stderr,code)) }
+            let result=agency.role_result(spec.kind,output.stdout)
+            if !result.error.is_empty() { return error(result.error) }
+            emit(result.text)
+        } else { emit(agency.suggest(arg(args, 1), arg(args, 2))) }
+    } else { return error("Unknown command. See agency help.") }
+    0
+}
+
+priv fn modify(mut db: agency.Store, args: Vec<str>, at: u64, home:str) -> agency.Outcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let op = args[0].clone()
+    let id = by_id(args, 1)
+    let text = arg(args, 2)
+    if text == "-" && (op == "send" || op=="steer" || op == "note" || op == "answer") {
+        let limit=if op=="send" || op=="steer" { agency.MAX_TEXT } else { 24000 }
+        let .Ok(bytes) = try std.sys.Stdio.read_all_bytes(limit) else { return agency.problem("Cannot read the message from stdin. Check the size limit.") }
+        let .Ok(decoded)=try bytes.to_str() else { return agency.problem("Use UTF-8 input.") }
+        text = move decoded
+    }
+    match op {
+        "init" => agency.ok(1)
+        "group" => agency.group_create(mut db, arg(args, 1))
+        "rename-group" => agency.rename_group(mut db,id,text)
+        "rename-room" => agency.rename_room(mut db,id,text)
+        "rename-department" => agency.rename_department(mut db,id,text)
+        "move-project" => agency.move_project(mut db,id,agency.number(text))
+        "archive-project" | "restore-project" => agency.set_project_archived(mut db,id,op=="archive-project")
+        "archive-channel" | "restore-channel" => agency.set_channel_archived(mut db,id,op=="archive-channel")
+        "project" => agency.project_edit(mut db, 0, id, text, opt(args, "--brief"), if args.contains("--empty") { "lead" } else { opt(args,"--preset","mixed") })
+        "department" => agency.department_create(mut db, id, text)
+        "delete-department" => agency.delete_department(mut db, id, agency.number(opt(args,"--move-to","0")))
+        "close-chat" | "reopen-chat" => agency.set_chat_closed(mut db, id, op=="close-chat")
+        "repo" => {
+            if !agency.repo_exists(text) { return agency.problem("Choose a local Git repository with a .git directory.") }
+            agency.attach_repo(mut db,id,text,agency.number(opt(args,"--developer")),opt(args,"--checks","git"))
+        }
+        "browser-checks" => agency.web_policy(mut db,id,text)
+        "visual-review" => agency.visual_policy(mut db,id,if text=="off" { 0 } else { agency.number(text) },args.contains("--consent"))
+        "detach" => agency.attach_repo(mut db,id,"",0,"git")
+        "use" => agency.assign_team(mut db,id,by_id(args,2))
+        "local" => agency.local_setup(mut db,arg(args,1),opt(args,"--endpoint",agency.LOCAL_CHAT),args.contains("--default"))
+        "lead" => agency.make_lead(mut db, id)
+        "channel" => agency.room_create(mut db, id, 0, text)
+        "direct" => {
+            let .Some(a) = agency.find_agent(db, id) else { return agency.problem("Choose an agent ID.") }
+            let project = db.agents[a].project
+            agency.room_create(mut db, project, id, text)
+        }
+        "agent" | "edit-agent" => {
+            let a = agency.Agent { id: 0, project: id, dept: by_id(args, 2), name: arg(args, 3), role: arg(args, 4), provider: db.settings.default_provider }
+            if op == "edit-agent" {
+                let .Some(ix) = agency.find_agent(db, id) else { return agency.problem("Choose an agent ID.") }
+                a = db.agents[ix].clone()
+            }
+            a.role = opt(args, "--role", a.role)
+            a.name = opt(args, "--name", a.name)
+            a.instructions = opt(args, "--instructions", a.instructions)
+            if args.contains("--summary") { a.instructions = agency.suggest(a.role, opt(args, "--summary")) }
+            if args.contains("--provider") { agency.switch_provider(mut a,agency.number(opt(args, "--provider"))) }
+            if args.contains("--model") {
+                a.model=opt(args,"--model")
+                if a.model=="default" { a.model="" }
+            }
+            if args.contains("--effort") {
+                a.effort=opt(args,"--effort")
+                if a.effort=="default" { a.effort="" }
+            }
+            if args.contains("--department") { a.dept = agency.number(opt(args, "--department")) }
+            if args.contains("--active") { a.active = opt(args, "--active") == "on" }
+            if args.contains("--web") { a.browser = opt(args, "--web") == "on" }
+            if args.contains("--browser") { a.browser = true }
+            if args.contains("--skills") {
+                a.skills = []
+                for token in opt(args, "--skills").split(",") { if !token.is_empty() { a.skills.push(agency.number(token)) } }
+            }
+            agency.agent_edit(mut db, move a)
+        }
+        "skill" => {
+            let body = agency.read_skill(text)
+            if body.is_empty() { return agency.problem("Choose nonempty UTF-8 text up to 64 KiB.") }
+            agency.skill_create(mut db, arg(args, 1), body, "Imported")
+        }
+        "topic" => agency.topic_create(mut db,id,text,opt(args,"--kind","Topic"))
+        "link" => agency.relate(mut db,id,by_id(args,2),arg(args,3),by_id(args,4))
+        "unlink" => agency.unlink(mut db,id)
+        "note" => agency.observe(mut db,id,agency.number(opt(args,"--topic")),text,at)
+        "accept-note" | "forget" => agency.review_note(mut db,id,op=="accept-note")
+        "provider" | "connect" => {
+            let p = agency.Provider { id: 0, name: arg(args, 1), kind: "custom", model: text.clone(), endpoint: arg(args, 3) }
+            if op == "provider" {
+                let .Some(i) = agency.find_provider(db, id) else { return agency.problem("Choose a provider ID.") }
+                p = db.providers[i].clone()
+            }
+            p.model = opt(args, "--model", p.model)
+            p.endpoint = opt(args, "--endpoint", p.endpoint)
+            p.key_env = opt(args, "--key-env", p.key_env)
+            if args.contains("--enabled") { p.enabled = opt(args, "--enabled") == "on" }
+            agency.provider_edit(mut db, move p)
+        }
+        "set" => agency.set_option(mut db, arg(args, 1), text)
+        "send" | "steer" => {
+            let picks:Vec<agency.Picked>=[]
+            for i in 3..args.len() {
+                if args[i]=="--attach" && i+1<args.len() {
+                    let file=agency.pick_file(args[i+1],agency.bytes_left(picks))
+                    let issue=agency.add_pick(mut picks,move file)
+                    if !issue.is_empty() { return agency.problem(issue) }
+                }
+            }
+            if op=="steer" {
+                let .Some(i)=agency.find_mission(db,id) else { return agency.problem("Run not found.") }
+                let m=db.missions[i].clone()
+                return agency.submit_files(mut db,home,m.room,m.agent,m.mode,text,picks,id,at)
+            }
+            let target=agency.number(opt(args,"--agent"))
+            if target>0 && agency.find_room(db,id) is .Some(r) && db.rooms[r].direct!=0 && db.rooms[r].direct!=target {
+                return agency.problem("That direct chat belongs to a different agent. Check agency rooms.")
+            }
+            agency.submit_files(mut db,home,id,target,opt(args,"--mode","team"),text,picks,0,at)
+        }
+        "unqueue" => agency.remove_queued(mut db,id)
+        "retry-queued" => agency.retry_queued(mut db,id)
+        "steer-queued" => agency.steer_queued(mut db,id,by_id(args,2),at)
+        "answer" => agency.answer(mut db, id, text, at)
+        "pause" => agency.pause_run(mut db, id, true, at)
+        "resume" => agency.pause_run(mut db, id, false, at)
+        "stop" => agency.cancel_run(mut db, id, at)
+        "work" => agency.ok(0)
+        _ => agency.problem("Unknown command. See agency help.")
+    }
+}
+
+priv fn work(mut db: agency.Store, home: str, start_index: u64, mut c:Conversation, lines:std.sync.Channel<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let rt = agency.runtime(home, db)
+    let index = start_index
+    let flights = Vec.new_linear<agency.Flight>()
+    while agency.has_work(db) || rt.running > 0 {
+        flights = agency.pump(mut db, mut rt, move flights, agency.now())
+        if c.room!=0 && rt.error.is_empty() { live_input(mut c,lines,mut db,mut rt) }
+        while index < db.posts.len() {
+            let msg = db.posts[index]
+            emit("[${msg.kind}] ${agency.name_of(db, msg.agent)}  ${msg.body}")
+            index += 1
+        }
+        if !rt.error.is_empty() { break }
+        if agency.has_work(db) || rt.running > 0 { std.time.sleep(std.time.millis(40)) }
+    }
+    agency.close_all(move flights)
+    if !rt.error.is_empty() { return error(rt.error) }
+    if !rt.notice.is_empty() { emit(rt.notice) }
+    if agency.pending(db) > 0 { emit("A decision is waiting. Run agency inbox."); return 3 }
+    0
+}
+
+priv fn run(args: Vec<str>, home: str, mut c:Conversation, lines:std.sync.Channel<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" { emit(if arg(args,1)=="all" {REFERENCE} else {HELP}); return 0 }
+    if args[0] == "--version" { emit("Blood Agency 0.9.0"); return 0 }
+    let issue=argument_issue(args)
+    if !issue.is_empty() { return error(issue) }
+    if args[0]=="tour" { return run_tour(args) }
+    if args[0]=="demo" { return error("Use agency tour to explore Blood Agency without opening the workspace.") }
+    if args[0]=="local-models" {
+        let spec=agency.local_model_request(opt(args,"--endpoint",agency.LOCAL_CHAT),".")
+        if !spec.error.is_empty() {return error(spec.error)}
+        let .Ok(output)=try agency.execute(spec) else {return error("Could not query the local model list.")}
+        let code=match output.status {.Code(n)=>n.to_u64(),_=>255u64}
+        let result=agency.local_model_result(code,output.stdout)
+        if !result.error.is_empty() {return error(result.error)}
+        if args.contains("--json") {emit(std.json.encode(result.names))}
+        else {for name in result.names {emit(name)}}
+        return 0
+    }
+    if !agency.prepare_home(home) { return error("Cannot access the data folder.") }
+    let op = args[0].clone()
+    if read_only(op) {
+        let loaded = agency.open_store(home)
+        if !loaded.error.is_empty() { return error(loaded.error) }
+        return read(loaded.db, args, home)
+    }
+    let guard = std.sys.Fs.try_lock_path(agency.store_path(home)) ?? .None
+    let .Some(lock) = move guard else { return error("Agency is open in another writer. Close it first or set BLOOD_AGENCY_HOME.") }
+    defer std.sys.Fs.Lock.release(move lock)
+    let loaded = agency.open_store(home)
+    if !loaded.error.is_empty() { return error(loaded.error) }
+    let db = loaded.db.clone()
+    let at = agency.now()
+    let index = db.posts.len()
+    let running = agency.running(db)
+    if running > 0 { let _ = agency.recover(mut db, at) }
+    let result = apply_chat(mut c,mut db,args,at,home)
+    if !result.error.is_empty() { return error(result.error) }
+    if !agency.save_store(home, mut db) { return error("Unable to save the checkpoint.") }
+    if op == "init" { emit("Workspace ready at $home. Start with agency rooms."); return 0 }
+    if op=="local" {
+        let room=agency.room_for(db,result.id)
+        let lead=db.projects[agency.find_project(db,result.id) ?? 0].lead
+        let provider=db.agents[agency.find_agent(db,lead) ?? 0].provider
+        emit("Local team saved. No request sent. Test with agency test $provider or start agency chat $room --mode direct.")
+    }
+    if op=="send" && args.contains("--queue") {
+        if agency.queue_index(db,result.id).is_some() { emit("Waiting behind a run. See agency queue or remove it with agency unqueue ${result.id}.") }
+        else { emit("Run saved. See agency runs or agency tasks. Start pending work with agency work.") }
+    }
+    written(mut c,db,op,result.id)
+    if (op == "send" || op=="steer" || op=="steer-queued" || op=="retry-queued" || op == "answer" || op == "work" || op == "resume") && !args.contains("--queue") {
+        return work(mut db,home,index,mut c,lines)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args=std.os.args()
+        let home=agency.data_home()
+        let lines=std.sync.Channel.new<str>(32)
+        defer std.sync.Channel.release(move lines)
+        if !args.is_empty() && args[0]=="chat" {
+            provide { std.tasks.PoolTasks, std.os.Libc } { interactive(args,home,lines) }
+        } else {
+            let cli=Conversation {}
+            run(args,home,mut cli,lines)
+        }
+    }
+}

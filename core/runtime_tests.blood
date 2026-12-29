@@ -1,0 +1,30 @@
+namespace agency
+
+test "polling a paused run launches no work and leaves its checkpoint readable" {
+    provide { std.sys.Host } {
+        let db = agency_store()
+        let _ = start(mut db, 101, 0, "team", "Test", 100)
+        let run = db.missions[0].id
+        let _ = pause_run(mut db, run, true, 102)
+        let dir = std.r#test.TempDir.with_prefix("agency-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rt = runtime(dir.path(), db)
+        rt.dirty = true
+        let next = pump(mut db, mut rt, Vec.new_linear<Flight>(), 120)
+        close_all(move next)
+        assert rt.running == 0
+        assert rt.error.is_empty()
+        assert read_store(dir.path()).db.missions[0].status == "paused"
+    }
+}
+
+test "runner health request goes to an executable without shell expansion" {
+    provide { std.sys.Host } {
+        let path = locate("curl")
+        if path.is_empty() { return }
+        let spec = Launch { command: command(path, "", ["--version"], 8), kind: "version" }
+        let result = execute(spec)?
+        assert result.status is .Code(0)
+        assert result.stdout.contains("curl")
+    }
+}

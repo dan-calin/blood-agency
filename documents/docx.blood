@@ -1,0 +1,106 @@
+namespace documents
+
+// Only use the main Word document part. Do not follow relationships, read
+// metadata, macros, comments or external objects, or unpack files to disk.
+priv fn read_docx(data:[u8],mut out:std.bytes.Bytes) -> u8 {
+    let limits=zip.Options {max_entries:65535,max_archive_bytes:MAX_INPUT,max_entry_bytes:MAX_INPUT,max_inflated_bytes:MAX_INPUT*4,max_inflate_bytes:MAX_OUTPUT*6}
+    let .Ok(archive)=try zip.Archive.from_bytes_with(data,limits) else { return INVALID }
+    let .Ok(part)=try archive.bytes("word/document.xml",limits) else { return INVALID }
+    word_text(part,mut out)
+}
+
+priv fn word_text(part:[u8],mut out:std.bytes.Bytes) -> u8 {
+    let scanner=xml.Scanner.new()
+    scanner.push(part)
+    scanner.finish()
+    let stack:Vec<str>=[]
+    let prefix=""
+    let body:u64=0
+    let ignore:u64=0
+    let text:u64=0
+    let root=false
+    let seen_body=false
+    let hidden=false
+    let in_cell=false
+    let next_cell=false
+    let cell_gap=false
+    let tokens:u64=0
+    loop {
+        let .Ok(next)=try scanner.next() else { return INVALID }
+        let .Token {token}=next else { break }
+        tokens+=1
+        if tokens>5000000 { return TOO_BIG }
+        let buf=scanner.buffer()
+        if token.kind is .Declaration { return INVALID }
+        if token.kind is .Text || token.kind is .Cdata {
+            if text>0 && !hidden && ignore==0 {
+                let content=token.content(buf)
+                if content.len>MAX_OUTPUT*6 { return TOO_BIG }
+                if cell_gap { out.push_byte(' ');cell_gap=false }
+                if token.kind is .Cdata { out.push_bytes(content) }
+                else { xml.decode_into(content,mut out) }
+                if out.len()>MAX_OUTPUT { return TOO_BIG }
+            }
+            continue
+        }
+        if token.kind is .Comment || token.kind is .Pi { continue }
+        if token.qualified(buf).len>512 { return INVALID }
+        let tag=std.text.from_utf8_slice(token.qualified(buf)) ?? ""
+        if token.kind is .EndTag {
+            let depth=stack.len()
+            if depth==0 || stack[depth-1]!=tag { return INVALID }
+            if body>0 && ignore==0 && std.bytes.eq(token.prefix(buf),prefix) {
+                if token.named(buf,"p") {
+                    if in_cell { cell_gap=true } else { out.push_byte('\n') }
+                }
+                if token.named(buf,"tc") { in_cell=false;cell_gap=false }
+                if token.named(buf,"tr") { out.push_byte('\n');next_cell=false }
+                if token.named(buf,"r") { hidden=false }
+            }
+            if depth==text { text=0 }
+            if depth==ignore { ignore=0 }
+            if depth==body { body=0 }
+            let _=stack.try_remove(depth-1)
+            if out.len()>MAX_OUTPUT { return TOO_BIG }
+            continue
+        }
+        let empty=token.kind is .EmptyTag
+        if stack.is_empty() {
+            if root || !token.named(buf,"document") || empty { return INVALID }
+            prefix=std.text.from_utf8_slice(token.prefix(buf)) ?? ""
+            let key=if prefix.is_empty() { "xmlns" } else { "xmlns:$prefix" }
+            let .Some(ns)=token.attr_qualified(buf,key) else { return INVALID }
+            let uri=ns.value(buf)
+            if uri!="http://schemas.openxmlformats.org/wordprocessingml/2006/main" && uri!="http://purl.oclc.org/ooxml/wordprocessingml/main" { return INVALID }
+            root=true
+        }
+        if !empty {
+            if stack.len()>=128 { return TOO_BIG }
+            stack.push(tag.clone())
+        }
+        if !std.bytes.eq(token.prefix(buf),prefix) || ignore!=0 { continue }
+        if token.named(buf,"body") && !empty {
+            if seen_body || stack.len()!=2 { return INVALID }
+            body=stack.len()
+            seen_body=true
+        }
+        if body==0 { continue }
+        if !empty && (token.named(buf,"del") || token.named(buf,"moveFrom")) { ignore=stack.len();continue }
+        if token.named(buf,"vanish") || token.named(buf,"webHidden") { hidden=true }
+        if token.named(buf,"r") { hidden=false }
+        if hidden { continue }
+        if token.named(buf,"tr") { next_cell=false }
+        if token.named(buf,"tc") {
+            if next_cell { out.push_byte('\t') }
+            next_cell=true
+            in_cell=!empty
+            cell_gap=false
+        }
+        if token.named(buf,"t") && !empty { text=stack.len() }
+        if token.named(buf,"tab") { out.push_byte('\t') }
+        if token.named(buf,"br") || token.named(buf,"cr") { out.push_byte('\n') }
+        if out.len()>MAX_OUTPUT { return TOO_BIG }
+    }
+    if !stack.is_empty() || !root || !seen_body { return INVALID }
+    0
+}

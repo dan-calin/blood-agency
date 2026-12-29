@@ -1,0 +1,127 @@
+namespace agency
+
+priv fn repo_fixture(mut db:Store) -> u64 {
+    let root=if std.os.target() is .Windows { "C:\\fixture" } else { "/tmp/fixture" }
+    assert attach_repo(mut db,100,root,102,"git").error.is_empty()
+    begin_fixture(mut db)
+}
+
+priv fn inspect_fixture(mut db:Store,lead:u64,move paths:Vec<str>,at:u64) {
+    let attempt=db.tasks[0].attempts
+    receive(mut db,lead,attempt,Reply {action:"inspect",paths:move paths},at)
+    let local=claim(mut db,at+1)
+    assert local!=0 && local!=lead
+    let c=find_task(db,local) ?? 0
+    let returned=db.tasks[c].paths.clone()
+    db.tasks[c].read_paths=move returned
+    receive(mut db,local,1,Reply {text:"Tracked files"},at+2)
+}
+
+test "Persistent defaults to unlimited, keeps short modes bounded and allows independent limits" {
+    let db=agency_store()
+    let lead=begin_fixture(mut db)
+    assert db.missions[0].budget==0 && db.missions[0].deadline==0
+    assert !expire_runs(mut db,864000000)
+    assert prompt_for(db,db.tasks[0]).contains("Model call limit: unlimited")
+    assert !call_usage(db.missions[0]).contains("/0")
+    receive(mut db,lead,1,Reply {text:"Completed after ten days"},864000000)
+    assert db.missions[0].status=="done"
+    assert model_limit(db.settings,"direct")==5 && model_limit(db.settings,"team")==12
+    assert run_minutes(db.settings,"team")==60
+    assert set_option(mut db,"minutes","90").id!=0
+    let _=start(mut db,101,102,"persistent","timed",2000)
+    assert db.missions[1].budget==0 && db.missions[1].deadline==5402000
+    assert set_option(mut db,"minutes","unlimited").id!=0
+    assert set_option(mut db,"calls","2").id!=0
+    let _=start(mut db,101,102,"persistent","limited",3000)
+    assert db.missions[2].budget==2 && db.missions[2].deadline==0
+    assert set_option(mut db,"calls","garbage").id==0
+    assert set_option(mut db,"idle-minutes","0").id==0
+    assert db.settings.idle_minutes==15 && db.settings.calls==2
+    assert set_option(mut db,"calls","off").id!=0 && valid_store(db)
+}
+
+test "A model at its last call can inspect and then explicitly continue unlimited without global edits" {
+    let db=agency_store()
+    db.settings.calls=1
+    let lead=repo_fixture(mut db)
+    inspect_fixture(mut db,lead,[],1020)
+    assert db.missions[0].used==1 && db.tasks[1].provider==0 && pending(db)==0
+    assert claim(mut db,1030)==0 && pending(db)==1
+    assert db.inbox[0].kind=="limit"
+    let q=db.inbox[0].id
+    assert answer(mut db,q,"unlimited",1040).error.is_empty()
+    assert db.settings.calls==1 && db.missions[0].budget==0 && db.missions[0].deadline==0
+    assert claim(mut db,1041)==lead && db.missions[0].used==2 && valid_store(db)
+}
+
+test "a blocked model must not strand last-call local work in a parallel run" {
+    let db=agency_store()
+    db.settings.calls=2
+    let root=if std.os.target() is .Windows { "C:\\fixture" } else { "/tmp/fixture" }
+    assert attach_repo(mut db,100,root,104,"git").error.is_empty()
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"delegate",tasks:[
+        Assignment {target:104,task:"Implement"},Assignment {target:106,task:"Design"}
+    ]},1100)
+    let dev=claim(mut db,1110)
+    assert claim(mut db,1111)==0 && pending(db)==0
+    receive(mut db,dev,1,Reply {action:"change",files:[FileDraft {name:"file.txt",body:"ok"}]},1120)
+    let git=claim(mut db,1121)
+    assert git!=0 && db.tasks[3].kind=="change" && db.missions[0].used==2
+    assert claim(mut db,1122)==0 && pending(db)==0
+    receive(mut db,git,1,Reply {text:"Saved"},1123)
+    assert claim(mut db,1130)==0 && pending(db)==1 && valid_store(db)
+    let q=db.inbox[0].id
+    assert !answer(mut db,q,"retry",1140).error.is_empty()
+    assert valid_store(db)
+}
+
+test "browser work uses a local task and never reserves an extra model call" {
+    let db=agency_store()
+    db.settings.calls=2
+    db.settings.browser=true
+    db.agents[0].browser=true
+    let lead=begin_fixture(mut db)
+    receive(mut db,lead,1,Reply {action:"browse",url:"https://github.com/example"},1020)
+    let page=claim(mut db,1021)
+    assert page>0 && db.missions[0].used==1
+    receive(mut db,page,1,Reply {text:"Offline fixture"},1022)
+    assert claim(mut db,1023)==lead && db.missions[0].used==2 && valid_store(db)
+}
+
+test "legacy tool charges migrate once without changing a waiting decision or a custom budget" {
+    provide { std.sys.MemFs } {
+        let db=agency_store()
+        db.settings.calls=30
+        db.settings.minutes=90
+        let lead=repo_fixture(mut db)
+        inspect_fixture(mut db,lead,[],1030)
+        db.missions[0].budget=1
+        assert claim(mut db,1040)==0
+        db.version=1
+        db.missions[0].used=2
+        db.missions[0].budget=2
+        std.sys.Fs.make_dir_all("legacy")?
+        let before=std.json.encode(db)
+        std.sys.write_text(store_path("legacy"),before)?
+        let state=read_store("legacy")
+        assert state.error.is_empty() && state.upgraded && state.db.missions[0].used==1
+        assert pending(state.db)==1 && state.db.settings.calls==30
+        assert std.sys.Fs.read_text(store_path("legacy"))?==before
+        let rollback=original_store_path("legacy",before)
+        assert !std.sys.Fs.exists(rollback)?
+        assert save_store("legacy",mut state.db)
+        let current=read_store("legacy")
+        assert !current.upgraded && current.db.missions[0].used==1 && valid_store(current.db)
+        assert std.sys.Fs.read_text("legacy/agency.previous.json")?==before
+        assert save_store("legacy",mut state.db)
+        assert std.sys.Fs.read_text("legacy/agency.previous.json")?!=before
+        assert std.sys.Fs.read_text(rollback)?==before
+        let basic=agency_store()
+        basic.version=1
+        basic.settings.calls=18
+        basic.settings.minutes=480
+        assert upgrade_store(mut basic) && basic.settings.calls==0 && basic.settings.minutes==0
+    }
+}

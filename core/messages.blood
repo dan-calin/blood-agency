@@ -1,0 +1,144 @@
+namespace agency
+
+// Waiting in a conversation is separate from running a task. No deadline,
+// provider call, history entry or Git copy is created until the prior run ends.
+@derive(std.Json)
+pub struct QueuedMessage {
+    pub id:u64
+    pub room:u64
+    pub agent:u64
+    pub mode:str
+    pub text:str
+    pub at:u64
+    pub files:Vec<Attachment>=[]
+    pub issue:str=""
+}
+
+pub fn live_run(db:Store, room:u64) -> u64 {
+    for i in 0..db.missions.len() {
+        let m=db.missions[db.missions.len()-1-i]
+        if m.room==room && !terminal(m.status) { return m.id }
+    }
+    0
+}
+
+pub fn queued_count(db:Store, room:u64) -> u64 {
+    let n:u64=0
+    for q in db.queue { if q.room==room { n+=1 } }
+    n
+}
+
+pub fn queue_index(db:Store, id:u64) -> Option<u64> {
+    for i in 0..db.queue.len() { if db.queue[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn recorded(mut db:Store, result:Outcome, files:Vec<Attachment>) -> Outcome {
+    if result.id!=0 { db.posts[db.posts.len()-1].files=files.clone() }
+    result.clone()
+}
+
+priv fn can_send(db:Store, room:u64, requested:u64, mode:str, text:str, files:Vec<Attachment>) -> Outcome {
+    if !valid_attachments(files) { return problem("Check the selected attachments.") }
+    if queued_count(db,room)>=50 { return problem("This chat already has 50 messages waiting. Remove a message or wait for a reply.") }
+    destination(db,room,requested,mode,text,false)
+}
+
+pub fn send_message(mut db:Store, room:u64, requested:u64, mode:str, text:str, at:u64, files:Vec<Attachment>=[]) -> Outcome {
+    let dest=can_send(db,room,requested,mode,text,files)
+    if dest.id==0 { return dest }
+    let pending=queued_count(db,room)
+    if pending==0 && live_run(db,room)==0 {
+        let result=start(mut db,room,dest.id,mode,text,at)
+        return recorded(mut db,result,files)
+    }
+    let r=find_room(db,room) ?? 0
+    let p=find_project(db,db.rooms[r].project) ?? 0
+    let solo=db.rooms[r].direct>0 || dest.id!=db.projects[p].lead
+    let id=take_id(mut db)
+    db.queue.push(QueuedMessage {id,room,agent:dest.id,mode:if solo { "direct" } else { mode.clone() },
+        text:text.trim(),at,files:files.clone()})
+    ok(id)
+}
+
+pub fn remove_queued(mut db:Store, id:u64) -> Outcome {
+    if queue_index(db,id).is_none() { return problem("This message has already left the queue.") }
+    db.queue.retain(|q| q.id!=id)
+    ok(id)
+}
+
+pub fn retry_queued(mut db:Store, id:u64) -> Outcome {
+    let .Some(i)=queue_index(db,id) else { return problem("This message has already left the queue.") }
+    db.queue[i].issue=""
+    ok(id)
+}
+
+priv fn ready_message(db:Store) -> Option<u64> {
+    let seen:Set<u64>=[]
+    for i in 0..db.queue.len() {
+        let q=db.queue[i]
+        if seen.insert(q.room) && q.issue.is_empty() && live_run(db,q.room)==0 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn dispatch_messages(mut db:Store, at:u64) -> bool {
+    let changed=false
+    while ready_message(db) is .Some(i) {
+        let q=db.queue[i].clone()
+        let result=start(mut db,q.room,q.agent,q.mode,q.text,at,true)
+        if result.id==0 { db.queue[i].issue=result.error.clone() }
+        else {
+            let _=recorded(mut db,result,q.files)
+            let _=remove_queued(mut db,q.id)
+        }
+        changed=true
+    }
+    changed
+}
+
+priv fn can_steer(db:Store,id:u64,text:str,files:Vec<Attachment>) -> Outcome {
+    let .Some(m)=find_mission(db,id) else { return problem("Run not found. Your draft is still here.") }
+    if db.missions[m].status!="active" { return problem("Steer works on an active run. Resume it or answer any open decisions first.") }
+    let room=db.missions[m].room
+    if find_room(db,room) is .Some(r) && db.rooms[r].archived { return problem("Reopen the chat to steer this run.") }
+    if text.trim().is_empty() || text.len()>24000 || !valid_attachments(files) { return problem("Check your instructions and attachments.") }
+    let total=text.len()
+    for p in db.posts {
+        if p.mission==id && p.kind=="steer" { total+=p.body.len() }
+    }
+    if total>48000 { return problem("This update exceeds the run's instruction limit. Queue it as a separate message.") }
+    ok(id)
+}
+
+pub fn steer(mut db:Store, id:u64, text:str, at:u64, files:Vec<Attachment>=[]) -> Outcome {
+    let check=can_steer(db,id,text,files)
+    if check.id==0 { return check }
+    let m=find_mission(db,id) ?? 0
+    let room=db.missions[m].room
+    let agent=db.missions[m].agent
+    // Stale model replies are rejected by attempt and status. The runtime
+    // drops their child processes before a replacement attempt can start.
+    // Let isolated Git writes, checks and browser reads finish safely.
+    for t in mut db.tasks {
+        if t.mission==id && !terminal(t.status) && t.status!="waiting" { reset_progress(mut t) }
+        if t.mission==id && t.status=="running" && t.kind!="browser" && !repo_task(t.kind) {
+            t.status="queued"
+            t.due=at
+        }
+    }
+    post(mut db,room,id,0,agent,"steer",text.trim(),at)
+    recorded(mut db,ok(id),files)
+}
+
+pub fn steer_queued(mut db:Store, queued:u64, run:u64, at:u64) -> Outcome {
+    let .Some(i)=queue_index(db,queued) else { return problem("This message has already left the queue.") }
+    let q=db.queue[i].clone()
+    let .Some(m)=find_mission(db,run) else { return problem("Run not found.") }
+    if db.missions[m].room!=q.room || db.missions[m].agent!=q.agent || db.missions[m].mode!=q.mode {
+        return problem("The message must be for the same chat, agent and mode.")
+    }
+    let result=steer(mut db,run,q.text,at,q.files)
+    if result.id>0 { let _=remove_queued(mut db,queued) }
+    result
+}

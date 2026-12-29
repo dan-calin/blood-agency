@@ -1,0 +1,35 @@
+namespace documents
+
+// A one-shot local reader. Only bytes received over the input pipe can
+// become an attachment. No password, source path, Office process or URL.
+priv const MAX_INPUT:u64=500*1024*1024
+priv const MAX_OUTPUT:u64=20*1024*1024
+priv const INVALID:u8=2
+priv const TOO_BIG:u8=3
+priv const EMPTY:u8=4
+priv const PROTECTED:u8=5
+
+priv fn read(kind:str) -> u8 needs { std.sys.Stdio, Pdf } {
+    let .Ok(data)=try std.sys.Stdio.read_all_bytes(MAX_INPUT) else { return TOO_BIG }
+    if data.len()==0 { return INVALID }
+    let out=std.bytes.Bytes.new()
+    let code=match kind {
+        "pdf"=>read_pdf(data.view_of(),mut out)
+        "docx"=>read_docx(data.view_of(),mut out)
+        _=>INVALID
+    }
+    if code!=0 { return code }
+    if out.len()>MAX_OUTPUT { return TOO_BIG }
+    let text=out.into_str_lossy()
+    if text.trim().is_empty() { return EMPTY }
+    if (try std.sys.Stdio.write_out(text)).is_err() { return INVALID }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Pdf } {
+        let args=std.os.args()
+        if args.len()!=1 { return INVALID }
+        read(args[0])
+    }
+}

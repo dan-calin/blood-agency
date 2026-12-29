@@ -1,0 +1,219 @@
+namespace studio
+
+priv fn reset_voice(mut s:State) {
+    s.voice=agency.Voice {}
+    s.voice_room=0
+    s.voice_recipient=0
+    s.voice_mode=""
+    s.voice_intent=""
+}
+
+priv fn voice_target_current(s:State) -> bool {
+    !s.read_only && s.page=="chat" && s.form.page.is_empty() &&
+        s.room==s.voice_room && s.recipient==s.voice_recipient && s.mode==s.voice_mode
+}
+
+priv fn start_voice(mut s:State,path:str) {
+    if s.read_only || s.page!="chat" || !s.form.page.is_empty() || agency.voice_busy(s.voice) { return }
+    if !s.voice_ok { s.error="Install the local voice folder before starting dictation.";return }
+    let c=s.db.settings
+    if c.voice_turbo && !s.has_turbo { s.error="Whisper Turbo is missing. Choose Small in Settings → Voice dictation.";return }
+    reset_voice(mut s)
+    s.voice_room=s.room
+    s.voice_recipient=s.recipient
+    s.voice_mode=s.mode.clone()
+    s.voice=agency.Voice {phase:"start",language:agency.preferred_language(c),turbo:c.voice_turbo,cpu_only:c.voice_cpu,path:path.clone(),started:s.now}
+    if !path.is_empty() { s.voice_intent="edit" }
+}
+
+priv fn voice_listening(s:State) -> bool {
+    s.voice.path.is_empty() && s.voice_intent.is_empty() && (s.voice.phase=="start" || s.voice.phase=="opening" || s.voice.phase=="listening")
+}
+
+priv fn stop_voice(mut s:State,edit:bool) {
+    if !voice_listening(s) || !voice_target_current(s) { return }
+    s.voice_intent=if edit { "edit" } else { "send" }
+    if s.voice.phase=="listening" { s.voice.phase="finish" }
+}
+
+// Enter is a single explicit request. Timeouts, file imports and "Edit first"
+// only fill the draft. Never follow a later change of chat or recipient.
+priv fn finish_voice(mut s:State) {
+    if s.voice.phase=="listening" && !s.voice_intent.is_empty() { s.voice.phase="finish";return }
+    if s.voice.phase!="ready" && s.voice.error.is_empty() { return }
+    if !voice_target_current(s) { reset_voice(mut s);return }
+    let send=s.voice_intent=="send" && s.voice.path.is_empty()
+    let transcript=s.voice.transcript.trim()
+    let issue=s.voice.error.clone()
+    reset_voice(mut s)
+    s.focus="message"
+    if !issue.is_empty() { s.error=move issue;return }
+    if transcript.is_empty() { s.error="No speech detected. Try again.";return }
+    if !s.draft.is_empty() && !s.draft.ends_with(" ") && !s.draft.ends_with("\n") { s.draft.push(" ") }
+    s.draft.push(transcript)
+    prepare_editor(mut s.entry,s.draft)
+    if send { submit(mut s) }
+}
+
+priv fn voice_action(mut s:State,key:str) -> bool {
+    if key=="dictate" && s.page=="chat" && s.form.page.is_empty() {
+        if s.db.settings.voice_language.is_empty() { open_form(mut s,"voice",s.room) }
+        else { start_voice(mut s,"") }
+        return true
+    }
+    if key=="voice-file" && s.form.page=="attachments" { s.req="voice-file";return true }
+    if s.form.page!="voice" { return false }
+    match key {
+        "voice-auto" | "voice-cpu" => if s.has_gpu { s.form.cpu_only=key=="voice-cpu" }
+        "voice-model" => if s.has_turbo { s.form.flag=!s.form.flag }
+        "lang-auto" | "lang-ro" | "lang-en" => s.form.role=key.replace("lang-","")
+        "voice-save" => {
+            if !s.voice_ok { s.error="Install the local voice folder to enable dictation.";return true }
+            let start=s.form.kind=="setup" && s.form.id==s.room && s.page=="chat"
+            let result=agency.configure_voice(mut s.db,s.form.role,s.form.flag)
+            if !result.error.is_empty() { s.error=result.error.clone();return true }
+            s.db.settings.voice_cpu=s.form.cpu_only
+            s.rt.dirty=true
+            s.form=Form {}
+            if start { start_voice(mut s,"") }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn language_name(lang:str) -> str {
+    if lang=="ro" { "Romanian" } else if lang=="en" { "English" } else { "Auto" }
+}
+
+priv fn model_name(turbo:bool) -> str { if turbo { "Whisper Turbo" } else { "Whisper Small" } }
+
+priv fn voice_preferences(s:State,mut v:ui.View<Msg>) {
+    let c=s.db.settings
+    let engine=if c.voice_cpu || !s.has_gpu { "CPU" } else { "GPU auto" }
+    let detail=if !s.voice_ok { "Local voice files are missing." }
+        else if c.voice_language.is_empty() { "Choose a language and a local Whisper model." }
+        else if c.voice_turbo && !s.has_turbo { "Whisper Turbo is missing. Choose Small to continue." }
+        else { "${language_name(c.voice_language)}  ·  ${model_name(c.voice_turbo)}  ·  $engine" }
+    v.row("voice",ui.Box {gap:15.0,align:.Center}) { mut v =>
+        v.col("summary",ui.Box {gap:5.0}) { mut v =>
+            label(mut v,"title","Voice dictation",16.0,TEXT,ui.FACE_SEMIBOLD)
+            paragraph(mut v,"selection",detail,12.5,MUTE)
+        }
+        button(mut v,"configure",if c.voice_language.is_empty() { "Set up voice" } else { "Configure" },act("form-voice"))
+    }
+}
+
+priv fn voice_fields(s:State,mut v:ui.View<Msg>) {
+    let f=s.form
+    if !s.voice_ok {
+        paragraph(mut v,"missing","Local dictation needs the voice folder from the desktop package. Place it beside the app, then reopen Blood Agency.",14.0,SUB)
+        return
+    }
+    v.row("provider",ui.Box {gap:9.0,align:.Center}) { mut v =>
+        icon(mut v,"mic","mic",ROSE)
+        label(mut v,"engine",model_name(f.flag),15.0,TEXT,ui.FACE_SEMIBOLD)
+        badge(mut v,"local","On this device",GREEN)
+        if s.has_turbo {
+            v.space()
+            button(mut v,"model",if f.flag { "Use Small" } else { "Use Turbo" },act("voice-model"))
+        }
+    }
+    let hint=if f.kind=="setup" { "Choose the language you speak. Next time, the microphone starts immediately. Change these choices in Settings → Voice dictation." }
+        else if s.db.settings.voice_turbo && !s.has_turbo { "Whisper Turbo is unavailable. Save to switch to Small." }
+        else { "These choices apply to dictation and audio imports across all projects. Saving here leaves the microphone off." }
+    paragraph(mut v,"help",hint,14.0,SUB)
+    v.row("languages",ui.Box {align:.Center,gap:8.0}) { mut v =>
+        for lang in ["auto","ro","en"] {
+            let selected=f.role==lang
+            let bg=hover(mut v,if selected { PINK_BG } else { CARD },8.0,if selected { ROSE } else { LINE })
+            v.row(lang,ui.Box {align:.Center,justify:.Center,gap:6.0,style:bg,h:.Fixed(37.0)}) { mut v =>
+                if selected { icon(mut v,"tick","check",ROSE) }
+                label(mut v,"name",language_name(lang),13.5,if selected { TEXT } else { SUB })
+            }
+            v.on_click(act("lang-$lang"))
+            v.describe_radio(selected)
+        }
+    }
+    v.row("device",ui.Box {gap:10.0,align:.Center}) { mut v =>
+        if s.has_gpu {
+            for mode in ["auto","cpu"] {
+                let on=f.cpu_only==(mode=="cpu")
+                let bg=hover(mut v,if on { PINK_BG } else { CARD },8.0,if on { ROSE } else { LINE })
+                v.row(mode,ui.Box {w:.Fixed(119.0),h:.Fixed(36.0),align:.Center,justify:.Center,gap:6.0,style:bg}) { mut v =>
+                    if on { icon(mut v,"check","check",ROSE) }
+                    label(mut v,"name",if mode=="auto" { "GPU auto" } else { "CPU only" },13.5,if on { TEXT } else { SUB })
+                }
+                v.on_click(act("voice-$mode"))
+                v.describe_radio(on)
+            }
+            paragraph(mut v,"hint",if f.cpu_only { "Runs Whisper on the processor." } else { "Vulkan with CPU fallback." },12.5,SUB)
+        } else { label(mut v,"cpu","CPU  ·  GPU helper not installed",13.0,SUB) }
+    }
+    paragraph(mut v,"privacy","Enter sends the final transcript. Esc cancels. Review after two minutes.",13.0,MUTE)
+}
+
+priv fn voice_actions(s:State,mut v:ui.View<Msg>) {
+    button(mut v,"cancel","Cancel",act("cancel"))
+    if s.voice_ok { button(mut v,"save",if s.form.kind=="settings" { "Save settings" } else { "Save & start" },act("voice-save"),true) }
+}
+
+// The live text belongs to the recorder. Only a successful final pass can
+// update the editable draft. Show the newest words even on a narrow window.
+priv fn voice_preview(s:State) -> str {
+    let words=s.voice.partial.trim()
+    let draft=agency.tail_text(s.draft,120).replace("\n"," ").trim()
+    if words.is_empty() { return move draft }
+    if words.starts_with("…") || words.len()>220 { return if words.len()>220 { "… ${agency.tail_text(words,210)}" } else { words.clone() } }
+    if draft.is_empty() { return move words }
+    let joined="$draft $words"
+    if joined.len()>220 { return "… ${agency.tail_text(joined,210)}" }
+    move joined
+}
+
+priv fn voice_composer(s:State,mut v:ui.View<Msg>) {
+    let voice=s.voice
+    let rec=voice.phase=="listening"
+    let active=voice_listening(s)
+    let queue=agency.live_run(s.db,s.room)!=0
+    let elapsed=if rec && s.now>=voice.started { (s.now-voice.started)/1000 } else { 0 }
+    let seconds=elapsed%60
+    let clock=if seconds<10 { "${elapsed/60}:0$seconds" } else { "${elapsed/60}:$seconds" }
+    let state=if rec { "Listening" } else if active { "Starting microphone…" } else { "Transcribing locally…" }
+    let to=agency.compact(agency.name_of(s.db,s.voice_recipient),15)
+    let action=if queue { "Queue" } else { "Send" }
+    let display=voice_preview(s)
+    if !display.is_empty() {
+        paragraph(mut v,"live-transcript",display,16.0,TEXT)
+    }
+    v.row("recording",ui.Box {h:.Fixed(38.0),align:.Center,gap:10.0}) { mut v =>
+        icon(mut v,"mic","mic",ROSE)
+        label(mut v,"state",state,15.0,TEXT,ui.FACE_SEMIBOLD)
+        let engine=if !voice.accelerated { "CPU" } else if voice.device.is_empty() { "Auto" } else { "GPU" }
+        if !voice.partial.is_empty() { badge(mut v,"live",if rec { "$engine · Live draft" } else { "$engine · Preview" },ROSE) }
+        else if rec { badge(mut v,"device",engine,SUB) }
+        if rec { label(mut v,"time","$clock / 2:00",13.0,SUB) }
+        v.space()
+        v.row("signal",ui.Box {align:.Center,gap:3.0,w:.Hug,h:.Fixed(32.0)}) { mut v =>
+            for i in 0..32u64 {
+                let lit=if rec { i*100<voice.level*32 } else { ((s.now/120+i)%12)<4 }
+                let st=panel(mut v,if lit { ROSE } else { 0x434349 },2.0)
+                v.rect("bar-$i",ui.Box {w:.Fixed(4.0),h:.Fixed(if lit { 21.0 } else { 8.0 }),style:st})
+            }
+        }
+    }
+    v.row("voice-actions",ui.Box {h:.Fixed(38.0),align:.Center,gap:8.0}) { mut v =>
+        let target=if active { "$to  ·  ${mode_name(s.voice_mode)}" }
+            else if s.voice_intent=="send" { "$action to $to when ready" } else { "Adding to draft" }
+        label(mut v,"target",target,13.0,SUB,ui.FACE_MEDIUM)
+        if !s.draft.is_empty() || !s.picks.is_empty() {
+            badge(mut v,"draft",if s.picks.is_empty() { "+ draft" } else { "+ draft & files" },SUB)
+        }
+        v.space()
+        button(mut v,"cancel","Cancel",act("cancel"))
+        if active {
+            button(mut v,"edit","Edit first",act("voice-edit"))
+            button(mut v,"send",action,act("voice-send"),true)
+        }
+    }
+}

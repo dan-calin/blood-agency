@@ -1,0 +1,50 @@
+namespace agency
+
+pub const MAX_DOCUMENT:u64=500*1024*1024
+
+// Resolve companions beside the invoked program, including CLI launches via PATH.
+priv fn program_dir() -> str needs {std.sys.Fs,std.sys.Env} {
+    let .Some(arg)=std.os.argv0_bytes() else { return "" }
+    let exe=arg.to_str() ?? ""
+    if exe.is_empty() { return "" }
+    let file=if exe.contains("/") || exe.contains("\\") { exe.clone() } else { std.sys.which(exe,.BinaryOnly) ?? "" }
+    if file.is_empty() { return "" }
+    let path=std.path.resolve(file) ?? ""
+    std.path.parent_in(std.path.host_flavor(),path) ?? ""
+}
+
+priv fn document_type(name:str) -> str {
+    let base=lower(name)
+    if base.ends_with(".pdf") { return "pdf" }
+    if base.ends_with(".docx") { return "docx" }
+    ""
+}
+
+// Only the extracted UTF-8 text can become a local snapshot or provider input.
+priv fn extract_document(name:str,kind:str,bytes:[u8]) -> Picked needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let root=program_dir()
+    let dir=std.path.join(root,"documents")
+    let file=if std.os.target() is .Windows { "agency-reader.exe" } else { "agency-reader" }
+    let program=std.path.join(dir,file)
+    let missing="Local document reader missing. Restore the documents folder beside the app."
+    if root.is_empty() || !(std.sys.Fs.exists(program) ?? false) { return Picked {error:missing} }
+    let spec=command(program,dir,[kind.clone()],120)
+    let .Ok(reader)=try std.sys.spawn_io(spec,std.sys.SpawnOptions.piped()) else { return Picked {error:missing} }
+    if (try reader.write_all(bytes)).is_err() {
+        reader.abort()
+        return Picked {error:"The local document reader did not accept this file."}
+    }
+    reader.close_stdin()
+    let .Ok(done)=try reader.close() else { return Picked {error:"Extraction timed out or failed. Try a shorter document."} }
+    let status=match done.status { .Code(n)=>n.to_u64(), _=>255u64 }
+    if status!=0 {
+        let msg=match status {
+            3=>"Document extraction reached its safety limit. Keep the extracted text under 20 MB."
+            4=>"No text found. Scanned images need OCR before attachment."
+            5=>"Protected PDFs are not supported. Choose a readable document."
+            _=>"Cannot read this document. Check that it is a valid, unprotected PDF or Word .docx file."
+        }
+        return Picked {error:move msg}
+    }
+    picked("${cut(name,196)}.txt",std.bytes.of_str(done.stdout.trim()))
+}

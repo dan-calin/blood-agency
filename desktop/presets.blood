@@ -1,0 +1,115 @@
+namespace studio
+
+// A starter always fills a draft. The label and the text use the same entry.
+priv struct Starter {
+    symbol: str
+    title: str
+    text: str
+}
+
+priv fn suggestion(symbol:str, title:str, text:str) -> Starter {
+    Starter { symbol:symbol.clone(), title:title.clone(), text:text.clone() }
+}
+
+priv fn project_starters(s:State) -> Vec<Starter> {
+    let key=s.db.projects[current_project(s)].preset
+    match key {
+        "software" => [
+            suggestion("code","Build a feature","Define acceptance criteria, agree on an interface, implement a small working feature in the approved copy and report the tests for "),
+            suggestion("search","Investigate a bug","Reproduce the failure, isolate its cause, propose a minimal fix and add a regression test for "),
+            suggestion("check","Review a release","Check compatibility, error states, test coverage and rollback steps before releasing ")
+        ]
+        "game" => [
+            suggestion("game","Build a playable prototype","Design the core loop and controls, implement one playable encounter and specify playtest checks for "),
+            suggestion("edit","Block out a level","Map a route with landmarks, encounters, rewards and checkpoints. Include pacing targets for "),
+            suggestion("spark","Tune the game feel","Propose concrete timing, movement and visual feedback changes. Include a frame budget and playtest plan for ")
+        ]
+        "marketing" => [
+            suggestion("campaign","Plan a campaign","Define an audience, offer, channels, budget options and a success metric for "),
+            suggestion("edit","Draft ad variations","Write three distinct ad concepts, each with a headline, body and one clear next step for "),
+            suggestion("search","Audit the funnel","Map each conversion step, identify the biggest evidence gaps and propose one measurable experiment for ")
+        ]
+        "design" => [
+            suggestion("edit","Design a user flow","Map the main path, empty states and error recovery. Prepare a screen-by-screen handoff for "),
+            suggestion("search","Review accessibility","Check keyboard paths, focus order, contrast, motion and error feedback. Prioritize fixes for "),
+            suggestion("team","Plan a usability test","Define realistic participant tasks, interview questions and success criteria to evaluate ")
+        ]
+        "research" => [
+            suggestion("search","Investigate a question","Compare primary sources, cite relevant evidence and distinguish findings from assumptions about "),
+            suggestion("check","Compare alternatives","Define decision criteria, weigh the evidence and give me a recommendation with caveats for "),
+            suggestion("edit","Design an experiment","State a hypothesis, define the sample, outline the analysis and list threats to validity for ")
+        ]
+        "content" => [
+            suggestion("video","Write a video script","Create an original script with a clear opening, timed beats, a shot list and a satisfying ending for "),
+            suggestion("edit","Plan a content calendar","Propose a month of stories with formats, channels, audiences and a production schedule for "),
+            suggestion("campaign","Adapt a story for social","Prepare original short-form variations with captions and visual directions based on ")
+        ]
+        "lead" => [
+            suggestion("edit","Turn a goal into a plan","Break the work into milestones, identify the first deliverable and call out any missing decisions for "),
+            suggestion("team","Plan the team","Suggest roles, responsibilities and instructions for a small team to handle "),
+            suggestion("search","Review a proposal","Check assumptions, risks and evidence, then give me a recommendation about ")
+        ]
+        _ => [
+            suggestion("spark","Draft a launch plan and email","Save a one-page plan and an invitation email as separate drafts. Identify the audience and one success metric. Do not contact anyone. Plan the launch of "),
+            suggestion("code","Build and test a prototype","Build a runnable prototype of the smallest useful feature. Include tests and report what passed and what is still unverified. The idea is "),
+            suggestion("search","Compare three competitors","Create a comparison table and recommend one next step. Cite the sources you checked and flag evidence you could not verify. Compare three competitors for ")
+        ]
+    }
+}
+
+priv fn preset_button(mut v:ui.View<Msg>, key:str, selected:bool) {
+    let team=agency.team_preset(key)
+    let symbol=match key {
+        "software" => "code"
+        "game" => "game"
+        "marketing" => "campaign"
+        "design" => "edit"
+        "research" => "search"
+        "content" => "video"
+        "lead" => "person"
+        _ => "team"
+    }
+    let style=hover(mut v,if selected { PINK_BG } else { CARD },8.0,if selected { 0xa23c50 } else { 0x36363a })
+    v.row(key,ui.Box { h:.Fixed(41.0), pad:ui.Insets.xy(12.0,0.0), align:.Center, gap:10.0, style }) { mut v =>
+        icon(mut v,"type",symbol,if selected { ROSE } else { MUTE })
+        label(mut v,"name",team.name,13.5,if selected { TEXT } else { SUB },ui.FACE_MEDIUM)
+        v.space()
+        if selected { icon(mut v,"tick","check",ROSE) }
+    }
+    v.on_click(act("preset-$key"))
+    v.describe_radio(selected)
+}
+
+priv fn preset_picker(s:State, mut v:ui.View<Msg>) {
+    let keys=agency.preset_keys()
+    let current=agency.team_preset(s.form.kind)
+    let provider=agency.compact(agency.provider_name(s.db,s.db.settings.default_provider),24)
+    let count=current.members.len()+1
+    v.col("presets",ui.Box { gap:8.0 }) { mut v =>
+        v.row("head",ui.Box { h:.Fixed(23.0), align:.Center }) { mut v =>
+            label(mut v,"title","Team preset",13.0,SUB,ui.FACE_MEDIUM)
+            v.space()
+            let size=if count==1 { "1 agent" } else { "$count agents" }
+            label(mut v,"count","$size  ·  $provider",12.5,MUTE)
+        }
+        for row in 0..keys.len()/2 {
+            v.row("pair-$row",ui.Box { gap:9.0 }) { mut v =>
+                for index in 0..2u64 {
+                    let key=keys[2*row+index]
+                    preset_button(mut v,key,key==current.key)
+                }
+            }
+        }
+    }
+    let bg=panel(mut v,0x121214,9.0,LINE)
+    v.row("preview",ui.Box { gap:12.0, align:.Center, style:bg, pad:ui.Insets.xy(14.0,12.0) }) { mut v =>
+        avatar(mut v,"avatar",0,34.0)
+        v.col("summary",ui.Box { gap:4.0 }) { mut v =>
+            label(mut v,"title","Mara  ·  ${current.lead}",14.0,TEXT,ui.FACE_SEMIBOLD)
+            let roles:Vec<str>=[]
+            for person in current.members { roles.push(person.role.clone()) }
+            let team=if roles.is_empty() { "Add your own departments and specialists from Team." } else { std.text.join(roles,"  ·  ") }
+            paragraph(mut v,"roles",team,12.5,MUTE)
+        }
+    }
+}

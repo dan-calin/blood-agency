@@ -1,0 +1,169 @@
+namespace agency
+
+// Always use the submitted Git tree. Later edits in the working directory,
+// untracked files and later revisions of the same run must not change a download.
+priv fn submitted_tree(dir:str,t:Task,file:Artifact) -> str needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if git_object_id(t.test_tree) { return t.test_tree.clone() }
+    // Older Git-only runs had no recorded tree. Accept only an exact patch match.
+    let diff=repo_diff(dir)
+    if !diff.error.is_empty() { return "" }
+    let .Ok(current)=try execute(diff) else { return "" }
+    if !(current.status is .Code(0)) || current.stdout!=file.body { return "" }
+    let .Ok(tree)=try execute(git_launch("snapshot",dir,["write-tree"])) else { return "" }
+    let oid=tree.stdout.trim()
+    if !(tree.status is .Code(0)) || !git_object_id(oid) { return "" }
+    move oid
+}
+
+priv fn siblings(db:Store,task:u64) -> Vec<FileDraft> {
+    let files:Vec<FileDraft>=[]
+    for f in db.artifacts {
+        if f.task==task && safe_name(f.name) && safe_member(f.name) { files.push(FileDraft {name:f.name.clone(),body:f.body.clone()}) }
+    }
+    move files
+}
+
+pub fn app_request(home:str,db:Store,id:u64,mode:str) -> Launch needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    if mode!="desktop" && mode!="mobile" && mode!="open" { return blocked("Choose a preview size or Open app.") }
+    let .Some(f)=find_artifact(db,id) else { return blocked("Delivery not found.") }
+    let file=db.artifacts[f]
+    let entry=web_entry(db,file)
+    if entry.is_empty() { return blocked("No HTML app was delivered with this file.") }
+    let payload=WebRequest {entry:move entry,mode:mode.clone()}
+    if project_patch(db,file) {
+        let .Some(i)=find_task(db,file.task) else { return blocked("Task not found.") }
+        let .Some(m)=find_mission(db,db.tasks[i].mission) else { return blocked("Run not found.") }
+        payload.root=saved_copy(home,db.missions[m])
+        if payload.root.is_empty() { return blocked("Restore the isolated Git copy to view this app.") }
+        payload.git=locate("git")
+        if payload.git.is_empty() { return blocked("Install Git to open this snapshot.") }
+        payload.tree=submitted_tree(payload.root,db.tasks[i],file)
+        if payload.tree.is_empty() { return blocked("The saved patch no longer matches the copy. View changes to inspect the original delivery.") }
+    } else { payload.files=siblings(db,file.task) }
+    let spec=web_command(std.json.encode(payload),mode=="open")
+    if mode=="open" {
+        spec.kind="open-app"
+        spec.command.timeout_ns=86400000000000
+    }
+    move spec
+}
+
+pub fn app_path(home:str,db:Store,file:Artifact) -> str needs {std.sys.Fs} {
+    if !project_patch(db,file) { return available_artifact(home,db,file) }
+    let .Some(t)=find_task(db,file.task) else { return "" }
+    let .Some(m)=find_mission(db,db.tasks[t].mission) else { return "" }
+    let path=saved_copy(home,db.missions[m])
+    let entry=web_entry(db,file)
+    if path.is_empty() || !html_file(entry) { return "" }
+    for part in entry.split("/") {
+        path=std.path.join(path,part)
+        let .Ok(info)=try std.sys.Fs.lstat(path) else { return "" }
+        if !(info.kind is .Dir) && !(info.kind is .File) { return "" }
+    }
+    let .Ok(last)=try std.sys.Fs.lstat(path) else { return "" }
+    if last.kind is .File { move path } else { "" }
+}
+
+pub fn app_preview(home:str,db:Store,id:u64,mobile:bool) -> HtmlPreview needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let .Some(f)=find_artifact(db,id) else { return no_preview() }
+    let file=db.artifacts[f]
+    let .Some(i)=find_task(db,file.task) else { return no_preview() }
+    let t=db.tasks[i]
+    let size=if mobile { "mobile" } else { "desktop" }
+    let dir=workdir(home,t.mission,t.id)
+    if t.web_result.starts_with("Passed") && t.web_entry==web_entry(db,file) && safe_run_dir(home,t.mission,dir) {
+        let path=std.path.join(dir,"web-$size.png")
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path,3000000)) is .Ok(bytes) && bytes.len()>12 {
+            return HtmlPreview {phase:"image",png:bytes.into_vec()}
+        }
+    }
+    let spec=app_request(home,db,id,size)
+    if !spec.error.is_empty() { return HtmlPreview {phase:"error",error:spec.error.clone()} }
+    HtmlPreview {phase:"start",web:true,markup:spec.input.clone()}
+}
+
+// An interactive app is a separate child. It must not stall the scheduler,
+// use an agent call, or access the owner's normal browser profile.
+pub fn app_windows(move jobs:Vec<Flight>,mut error:str,spec:Launch,at:u64) -> Vec<Flight> needs {std.sys.Process} {
+    let next=Vec.new_linear<Flight>()
+    if !spec.error.is_empty() { error=spec.error.clone() }
+    else if spec.kind=="open-app" { error=begin_request(mut next,spec,0,0,at) }
+    for old in move jobs {
+        let job=move old
+        if !advance(mut job).is_empty() {
+            let Flight {child,..}=move job
+            child.abort()
+            error="Could not start the app window."
+            continue
+        }
+        if (job.child.try_wait() ?? .None).is_none() { next.push_linear(move job);continue }
+        let Flight {child,out,..}=move job
+        let .Ok(done)=try child.close() else { error="The app window stopped unexpectedly.";continue }
+        if !(done.status is .Code(0)) {
+            let message=out.into_str_lossy()
+            message.push(done.stdout)
+            let receipt=std.json.decode<WebReceipt>(message) ?? WebReceipt {summary:"Check the browser-checks installation."}
+            error="Could not open the app. ${cut(receipt.summary,300)}"
+        }
+    }
+    move next
+}
+
+priv fn exportable(path:str) -> bool {
+    if !safe_member(path) { return false }
+    for part in path.split("/") {
+        let name=lower(part)
+        if name=="node_modules" || name=="secrets" || name=="credentials.json" || name=="secrets.json" ||
+            name==".netrc" || name==".pypirc" || name=="id_ecdsa" || name==".git-credentials" ||
+            name.ends_with(".keystore") || name.ends_with(".kdbx") { return false }
+    }
+    true
+}
+
+pub fn project_zip(home:str,db:Store,id:u64,dest:str) -> str needs {std.sys.Fs,std.sys.Env,std.sys.Process} {
+    let .Some(f)=find_artifact(db,id) else { return "Choose a project delivery." }
+    let file=db.artifacts[f]
+    if !std.path.is_abs_in(std.path.host_flavor(),dest) || !lower(dest).ends_with(".zip") ||
+        dest.contains("\u{0}") || (std.sys.Fs.exists(dest) ?? true) || (try std.sys.Fs.lstat(dest)).is_ok() {
+        return "Choose a new absolute .zip path. Existing files will not be overwritten."
+    }
+    if !project_patch(db,file) {
+        if !html_file(file.name) { return "Choose an HTML delivery or Git patch." }
+        let archive=zip.Archive.new()
+        let names:Set<str>=[]
+        for draft in siblings(db,file.task) {
+            if !exportable(draft.name) { continue }
+            if !names.insert(lower(draft.name)) { return "This delivery has duplicate file names." }
+            if (try archive.put(draft.name,std.bytes.of_str(draft.body),.Deflated)).is_err() { return "Cannot package ${draft.name}." }
+        }
+        if !names.contains(lower(file.name)) { return "Missing HTML entry." }
+        if (try std.sys.Fs.write_atomic(dest,archive.to_bytes())).is_err() { return "Cannot save this ZIP. Choose a writable folder." }
+        return ""
+    }
+    let .Some(t)=find_task(db,file.task) else { return "Task not found." }
+    let .Some(m)=find_mission(db,db.tasks[t].mission) else { return "Run not found." }
+    let dir=saved_copy(home,db.missions[m])
+    if dir.is_empty() { return "The isolated Git copy is unavailable. You can still view the patch." }
+    let tree=submitted_tree(dir,db.tasks[t],file)
+    if tree.is_empty() { return "The staged project no longer matches the patch." }
+    let inspect=git_launch("project-files",dir,["ls-tree","-r","-z",tree.clone()])
+    if !inspect.error.is_empty() { return inspect.error.clone() }
+    let .Ok(listing)=try execute(inspect) else { return "Cannot inspect the Git snapshot." }
+    if !(listing.status is .Code(0)) { return "The saved Git tree is no longer available." }
+    let args:Vec<str>=["archive","--format=zip","--output=$dest",tree.clone(),"--","."]
+    let count:u64=0
+    for line in listing.stdout.split("\u{0}") {
+        if line.is_empty() { continue }
+        let fields=line.split("\t")
+        if fields.len()!=2 { return "Cannot safely archive a nonstandard file name." }
+        let name=fields[1]
+        if (line.starts_with("100644 blob ") || line.starts_with("100755 blob ")) && exportable(name) {
+            count+=1
+        } else { args.push(":(top,exclude,literal)$name") }
+    }
+    if count==0 { return "There are no exportable files in this snapshot." }
+    let spec=git_launch("project-zip",dir,move args)
+    let .Ok(result)=try execute(spec) else { return "Could not start Git archive." }
+    if !(result.status is .Code(0)) { return "Could not save the ZIP. Check the folder and available disk space." }
+    ""
+}

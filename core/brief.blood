@@ -1,0 +1,111 @@
+namespace agency
+
+// An owner-only digest built from checkpoints. No additional model request.
+@derive(std.Json)
+pub struct BriefItem {
+    pub id: u64
+    pub project: u64
+    pub name: str
+    pub lead: str
+    pub status: str
+    pub goal: str
+    pub summary: str
+    pub verification: str
+    pub used: u64
+    pub updated: u64
+    pub decisions: u64
+    pub files: u64
+    pub proposals: u64
+}
+
+pub fn brief(db: Store, at: u64) -> Vec<BriefItem> {
+    let since=if at>86400000 { at-86400000 } else { 0 }
+    let recent:Map<u64,u64>=[]
+    let files:Map<u64,u64>=[]
+    let decisions:Map<u64,u64>=[]
+    let proposals:Map<u64,u64>=[]
+    let tasks:Map<u64,u64>=[]
+    for post in db.posts {
+        if post.at>=since && post.mission!=0 { recent.insert(post.mission,post.at) }
+    }
+    for t in db.tasks { tasks.insert(t.id,t.mission) }
+    for file in db.artifacts {
+        let m=tasks.lookup(file.task) ?? 0
+        let n=files.lookup(m) ?? 0
+        files.insert(m,n+1)
+    }
+    for q in db.inbox {
+        if q.resolved { continue }
+        let m=tasks.lookup(q.task) ?? 0
+        let n=decisions.lookup(m) ?? 0
+        decisions.insert(m,n+1)
+    }
+    for note in db.notes {
+        if note.review=="pending" {
+            let n=proposals.lookup(note.mission) ?? 0
+            proposals.insert(note.mission,n+1)
+        }
+    }
+    let result:Vec<BriefItem>=[]
+    for pass in 0..3u64 {
+        for i in 0..db.missions.len() {
+            let m=db.missions[db.missions.len()-1-i]
+            if m.mode=="direct" { continue }
+            let updated=recent.lookup(m.id) ?? m.started
+            let pending=decisions.lookup(m.id) ?? 0
+            let review=proposals.lookup(m.id) ?? 0
+            if updated<since && terminal(m.status) && pending==0 && review==0 { continue }
+            let bucket:u64=if pending!=0 { 0 } else if !terminal(m.status) { 1 } else { 2 }
+            if bucket!=pass { continue }
+            let .Some(r)=find_room(db,m.room) else { continue }
+            let .Some(p)=find_project(db,db.rooms[r].project) else { continue }
+            let project=db.projects[p]
+            result.push(BriefItem { id:m.id,project:project.id,name:project.name.clone(),lead:name_of(db,m.agent),
+                status:m.status.clone(),goal:compact(m.goal,180),summary:compact(m.result,380),verification:m.verification.clone(),
+                used:m.used,updated,decisions:pending,files:files.lookup(m.id) ?? 0,proposals:review })
+        }
+    }
+    move result
+}
+
+pub fn count_label(n: u64, name: str) -> str {
+    if n==1 { "1 $name" } else { "$n ${name}s" }
+}
+
+pub fn brief_markdown(items: Vec<BriefItem>) -> str {
+    let text="# Daily brief\n\nTeam activity in the last 24 hours and older open items. Direct chats are excluded.\n"
+    if items.is_empty() { text.push("\nNo team activity to report.\n") }
+    for item in items {
+        text.push("\n## ${item.name} · run #${item.id} · ${item.status}\n\n${item.goal}\n\n")
+        if !item.summary.is_empty() { text.push("${item.summary}\n\n") }
+        let calls=count_label(item.used,"call")
+        let pending=count_label(item.decisions,"decision")
+        let files=count_label(item.files,"file")
+        let proposals=count_label(item.proposals,"memory proposal")
+        text.push("${item.lead} · $calls · $pending waiting · $files · $proposals\n")
+        if !item.verification.is_empty() { text.push("\n${item.verification}\n") }
+    }
+    move text
+}
+
+test "the owner's daily brief prioritizes open decisions and excludes direct and old resolved work" {
+    let db=agency_store()
+    let _=start(mut db,101,0,"persistent","Earlier",1000)
+    let old=claim(mut db,1010)
+    receive(mut db,old,1,Reply { text:"Old result" },1200)
+    let now:u64=100000000
+    let _=start(mut db,101,0,"team","Choose a release",1300)
+    let task=claim(mut db,1400)
+    receive(mut db,task,1,Reply { action:"owner",text:"Which day?" },1500)
+    let _=start(mut db,101,0,"team","New brief",now-1000)
+    let current=claim(mut db,now-999)
+    receive(mut db,current,1,Reply { text:"Summary",files:[FileDraft { name:"plan.md",body:"Plan" }] },now-800)
+    let _=start(mut db,101,104,"direct","Private conversation",now-400)
+    let items=brief(db,now)
+    assert items.len()==2 && items[0].decisions==1
+    assert items[1].files==1 && items[1].summary=="Summary"
+    let text=brief_markdown(items)
+    assert !text.contains("Private conversation") && !text.contains("Old result")
+    assert text.contains("Choose a release")
+    assert text.contains("1 decision waiting") && text.contains("1 file") && !text.contains("1 calls")
+}

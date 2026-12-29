@@ -1,0 +1,220 @@
+namespace studio
+
+priv fn board_fixture() -> State {
+    let db=agency.agency_store()
+    db.projects[0].web_checks=false
+    db.next_id=128
+    let outcome=agency.send_message(mut db,101,102,"team","Welcome flow",1000)
+    assert outcome.id==128
+    let lead=agency.claim(mut db,1010)
+    agency.receive(mut db,lead,1,agency.Reply {action:"delegate",text:"Theo will build the page.",tasks:[agency.Assignment {target:104,task:"Build the editor"}]},1020)
+    let dev=agency.claim(mut db,1030)
+    assert dev==132
+    agency.receive(mut db,dev,1,agency.Reply {text:"Done",files:[agency.FileDraft {name:"Atlas.html",body:"<main>Ready</main>"}]},1040)
+    assert agency.claim(mut db,1050)==lead
+    agency.receive(mut db,lead,2,agency.Reply {text:"Open [Atlas.html](Atlas.html)."},1060)
+    assert agency.send_message(mut db,101,102,"team","Where is it?",1070).error.is_empty()
+    let follow=agency.claim(mut db,1080)
+    agency.receive(mut db,follow,1,agency.Reply {text:"Task #132 has Atlas.html."},1090)
+    initial(move db,"fixture",1100)
+}
+
+test "inspector reflow keeps the latest actions visible without pulling a reader out of history" {
+    for pinned in [true,false] {
+        let s=board_fixture()
+        s.show_team=false
+        for i in 0..8u64 {
+            agency.post(mut s.db,101,128,104,102,"handoff","Message $i about how to run local checks after opening the preview, with links to the original report and supporting documents.",1200+i)
+        }
+        let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+        frame(mut scene,s)
+        assert sync_transcript(mut scene,mut s)
+        frame(mut scene,s)
+        let id=work_area().child("chat").child("history-101")
+        if !pinned {
+            input_event(mut scene,mut s,.Wheel {x:499.0,y:341.0,dy:-245.0})
+        }
+        let _=sync_transcript(mut scene,mut s)
+        assert s.transcript_pinned==pinned
+        let before=scene.scroll_of(id)
+        tap(mut s,"inspect-task",132)
+        scene.invalidate()
+        frame(mut scene,s)
+        let moved=sync_transcript(mut scene,mut s)
+        assert moved==pinned
+        frame(mut scene,s)
+        if pinned {
+            assert scene.scroll_of(id)>before && !follow_chat(mut scene,mut s)
+        } else { assert scene.scroll_of(id)==before }
+    }
+}
+
+test "follow-up links in pre-update history open the actual task, file and originating run" {
+    let s=board_fixture()
+    for j in 0..s.db.posts.len() {
+        s.db.posts[j].task=0
+        s.db.posts[j].deliveries=[]
+    }
+    let p=s.db.posts[s.db.posts.len()-1].clone()
+    let file=s.db.artifacts[0].id
+    let ids=agency.delivery_ids(s.db,p)
+    assert ids==[file] && referenced_task(s.db,p,ids)==132
+    assert p.mission!=128
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let _=follow_chat(mut scene,mut s)
+    frame(mut scene,s)
+    let row=work_area().child("chat").child("history-101").child("post-${p.id}").child("entry")
+    assert click_node(mut scene,mut s,row.child("actions").child("task"))
+    assert s.side.task==132 && s.side.file==0 && s.page=="chat"
+    let panel=work_area().child("inspector")
+    assert click_node(mut scene,mut s,panel.child("detail-132").child("file-$file"))
+    assert s.side.task==132 && s.side.file==file && s.req=="load-delivery"
+    s.req=""
+    assert click_node(mut scene,mut s,panel.child("from").child("task"))
+    assert s.side.task==132 && s.side.file==0
+    assert click_node(mut scene,mut s,panel.child("owner").child("run"))
+    assert s.page=="run" && s.run==128 && s.side.task==0
+    tap(mut s,"chat",0)
+    scene.invalidate()
+    frame(mut scene,s)
+    let _=follow_chat(mut scene,mut s)
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,row.child("actions").child("report"))
+    assert s.page=="run" && s.run==128
+}
+
+test "board filters task ids before paging, with project isolation and direct file access" {
+    let s=board_fixture()
+    for i in 0..19u64 {
+        let at=1200+i*10
+        let o=agency.send_message(mut s.db,101,102,"team","Extra $i",at)
+        assert o.error.is_empty()
+        let task=agency.claim(mut s.db,at+1)
+        agency.receive(mut s.db,task,1,agency.Reply {text:"Done"},at+2)
+    }
+    tap(mut s,"board",0)
+    s.run_titles.insert(128,"Atlas Studio")
+    assert board_results(s).runs.len()>s.board_limit
+    for q in ["132","#132","Task #132","Theo","atlas.HTML","RUN #128","Atlas Studio","Build the editor"] {
+        change(mut s,"board-filter",q.clone())
+        let hits=board_results(s)
+        assert hits.runs.len()==1 && hits.files==1
+        assert s.db.missions[hits.runs[0].index].id==128 && s.db.tasks[hits.runs[0].tasks[0]].id==132
+    }
+    change(mut s,"board-filter","#1320")
+    assert board_results(s).runs.is_empty()
+    change(mut s,"board-filter","#132")
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let board=work_area().child("board")
+    let run=board.child("results-100-runs").child("run-128")
+    assert click_node(mut scene,mut s,run.child("tasks").child("task-132"))
+    assert s.side.task==132
+    assert click_node(mut scene,mut s,board.child("heading").child("files"))
+    assert s.side.task==0 && s.board_filter=="#132"
+    let file=s.db.artifacts[0].id
+    assert click_node(mut scene,mut s,board.child("results-100-files").child("file-$file"))
+    assert s.side.file==file && s.side.task==132
+    tap(mut s,"board-clear",0)
+    assert s.side.task==0 && s.board_filter.is_empty()
+    tap(mut s,"inspect-task",132)
+    change(mut s,"board-filter","Unrelated")
+    assert s.side.task==0
+    change(mut s,"board-filter","132")
+    s.project=900
+    assert board_results(s).runs.is_empty() && !can_inspect(s,132)
+    assert message_heading(" \n# **Atlas Studio**\r\nLine 2")=="Atlas Studio"
+    assert message_heading("Atlas Studio | Workflow editor  Please prepare a welcome flow so the team can review it before the end of the day.")=="Atlas Studio | Workflow editor"
+}
+
+test "global search opens saved files from other projects while preserving the original draft" {
+    let s=board_fixture()
+    let id=agency.new_project(mut s.db,s.db.groups[0].id,"Separate project","","mixed")
+    assert id>0
+    let room=agency.room_for(s.db,id)
+    open_room(mut s,room)
+    s.draft="Keep my draft"
+    assert !can_inspect(s,132)
+    tap(mut s,"search",0)
+    change(mut s,"filter","132")
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let file=s.db.artifacts[0].id
+    let results=work_area().child("search").child("results")
+    assert scene.rect_of(results.child("task-132")).is_some()
+    assert click_node(mut scene,mut s,results.child("file-$file"))
+    assert s.page=="board" && s.board_filter=="#132" && s.side.task==132 && s.side.file==file
+    assert s.project==100 && s.room==101 && s.draft.is_empty()
+    s.req=""
+    open_room(mut s,room)
+    assert s.draft=="Keep my draft"
+    start_at(mut s,["--task","132"])
+    assert s.page=="board" && s.side.task==132 && s.project==100
+    start_at(mut s,["--file","$file"])
+    assert s.side.file==file && s.req=="load-delivery"
+    assert !locate_work(mut s,99999,true)
+}
+
+test "narrow inspector closes without changing the current chat or losing a draft" {
+    let s=board_fixture()
+    let scene=ui.Scene.open<Msg>(2048,840.0,580.0)
+    s.draft="Keep me"
+    tap(mut s,"inspect-task",132)
+    frame(mut scene,s)
+    let panel=ui.key("root").child("slide-over").child("inspector")
+    assert click_node(mut scene,mut s,panel.child("heading").child("expand"))
+    assert s.side.wide
+    input_event(mut scene,mut s,.Key {key:.Escape})
+    assert s.side.task==0 && s.page=="chat" && s.draft=="Keep me"
+}
+
+test "URI lists accept only local UTF-8 files and reject ambiguous remote transfers" {
+    assert uri_paths("copy\r\n# data\r\nfile:///tmp/A%20B.png\r\nfile://localhost/tmp/%E4%BD%A0%E5%A5%BD.txt")==["/tmp/A B.png","/tmp/你好.txt"]
+    for bad in ["file://server/share","file:///tmp/%00","file:///%FF","file:/path%","file:////outside","https://host/a","/path","file:///tmp/a?arg","file:///tmp/%0Dmore"] {
+        assert file_uri(bad).is_empty()
+        assert uri_paths("file:///tmp/good.png\n$bad").is_empty()
+    }
+}
+
+test "inline links use only unambiguous saved items and support natural labels" {
+    let s=board_fixture()
+    let file=s.db.artifacts[0].id
+    let links=chat_links(s,[file],132,1320.0)
+    let parts=inline_tokens("Open **this file** [View the page](Atlas.html) or `Atlas.html` in #132.",links)
+    assert parts[1].face==ui.FACE_SEMIBOLD && parts[2].face==ui.FACE_SEMIBOLD
+    assert parts[3].value=="View the page" && parts[3].id==file && parts[3].key=="inspect-file"
+    assert parts[5].id==file && parts[7].id==132 && parts[7].key=="inspect-task"
+    for w in inline_tokens("Atlas.html.bak #1320 [unsafe](https://somewhere/Atlas.html) [unknown](missing.html)",links) {
+        assert w.id==0
+    }
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    let _=follow_chat(mut scene,mut s)
+    frame(mut scene,s)
+    let last=s.db.posts[s.db.posts.len()-1].id
+    let first=work_area().child("chat").child("history-101").child("post-$last").child("entry").child("text").child("line-0").child("inline").child("line-0")
+    assert click_node(mut scene,mut s,first.child("link-1"))
+    assert s.side.task==132 && s.side.file==0
+    tap(mut s,"side-close",0)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click_node(mut scene,mut s,first.child("link-3"))
+    assert s.side.file==file && s.req=="load-delivery"
+}
+
+test "Board can restrict results to the current chat and Ctrl F focuses its search" {
+    let s=board_fixture()
+    let room=agency.room_create(mut s.db,100,104,"Second chat").id
+    open_room(mut s,room)
+    tap(mut s,"board",0)
+    assert board_results(s).files==1 && can_inspect(s,132)
+    tap(mut s,"board-scope",0)
+    assert board_results(s).files==0 && !can_inspect(s,132)
+    tap(mut s,"board-scope",0)
+    let scene=ui.Scene.open<Msg>(2048,1320.0,850.0)
+    frame(mut scene,s)
+    input_event(mut scene,mut s,.Key {key:.Char {ch:'f'},mods:ui.Mods {cmd:true}})
+    input_event(mut scene,mut s,.Commit {text:"Task #132"})
+    assert s.board_filter=="Task #132" && board_results(s).tasks==1
+}

@@ -1,0 +1,38 @@
+namespace agency
+
+// The tour describes real controls. It has no Store, runtime or provider.
+@derive(std.Json)
+pub struct TourStep {
+    area:str
+    title:str
+    body:str
+    command:str
+}
+
+pub const TOUR_STEPS:u64=7
+
+pub fn tour_step(step:u64) -> TourStep {
+    match step {
+        1 => TourStep {area:"Projects",title:"Start with a project",
+            body:"Use + beside Projects to pick a team and add a brief. Each project keeps its own chats, files and memory.",
+            command:"agency projects    ·    agency presets"}
+        2 => TourStep {area:"Team",title:"Choose who does the work",
+            body:"Your lead delegates tasks. Add a specialist or select an agent to change their skills, model or effort.",
+            command:"agency agents    ·    agency skills"}
+        3 => TourStep {area:"Chat",title:"Give your team a goal",
+            body:"Write what you need and attach any files. Choose Direct for one agent, Team to delegate or Persistent for longer work.",
+            command:"agency rooms    ·    agency chat ROOM --mode team"}
+        4 => TourStep {area:"Inbox",title:"Answer a question",
+            body:"Questions from every project arrive here. Reply to unblock a task, or open Daily brief to catch up on recent work.",
+            command:"agency inbox    ·    agency answer DECISION TEXT"}
+        5 => TourStep {area:"Board",title:"Find a task or file",
+            body:"Open a run to see who did what. Press Ctrl+F and search by task number or filename to find a result.",
+            command:"agency runs    ·    agency tasks    ·    agency files"}
+        6 => TourStep {area:"Memory",title:"Keep decisions for later",
+            body:"Use Add observation to save a rule like “Write in UK English”. Review your team’s suggestions before reusing them.",
+            command:"agency notes    ·    agency recall PROJECT QUERY"}
+        _ => TourStep {area:"Providers",title:"Choose a model",
+            body:"Connect to a model on this device or use an existing Codex or Claude CLI session. Test sends one request.",
+            command:"agency doctor    ·    agency local MODEL"}
+    }
+}

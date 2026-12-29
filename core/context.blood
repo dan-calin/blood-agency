@@ -1,0 +1,124 @@
+namespace agency
+
+// Only display names and visibility change. Room, task and file IDs stay stable.
+pub fn rename_group(mut db:Store,id:u64,name:str) -> Outcome {
+    let title=compact(name,48)
+    if title.is_empty() { return problem("Give your group a name.") }
+    for g in db.groups {
+        if g.id!=id && lower(g.name)==lower(title) { return problem("That group already exists.") }
+    }
+    for g in mut db.groups {
+        if g.id==id { g.name=move title;return ok(id) }
+    }
+    problem("Group not found.")
+}
+
+pub fn rename_department(mut db:Store,id:u64,name:str) -> Outcome {
+    let title=compact(name,42)
+    if title.is_empty() { return problem("Give your department a name.") }
+    let owner:u64=0
+    for d in db.departments { if d.id==id { owner=d.project;break } }
+    if owner==0 { return problem("Choose a department in this project.") }
+    for d in db.departments {
+        if d.project==owner && d.id!=id && lower(d.name)==lower(title) { return problem("That department already exists.") }
+    }
+    for d in mut db.departments {
+        if d.id==id { d.name=move title;return ok(id) }
+    }
+    problem("Department not found.")
+}
+
+pub fn rename_room(mut db:Store,id:u64,name:str) -> Outcome {
+    let .Some(i)=find_room(db,id) else { return problem("Conversation not found.") }
+    let title=compact(name,64)
+    if title.is_empty() { return problem("Give this conversation a name.") }
+    if db.rooms[i].direct==0 {
+        let project=db.rooms[i].project
+        for r in db.rooms {
+            if r.id!=id && r.project==project && r.direct==0 && lower(r.name)==lower(title) {
+                return problem("That channel name is already in use in this project.")
+            }
+        }
+    }
+    db.rooms[i].name=move title
+    ok(id)
+}
+
+// Validate the entire move, including archived projects, before changing
+// anything. Removing a group must never delete projects or their histories.
+pub fn remove_group(mut db:Store,id:u64,destination:u64=0) -> Outcome {
+    if db.groups.len()<=1 { return problem("Keep at least one project group.") }
+    let source=for g in db.groups { if g.id==id { break true } } else { false }
+    if !source { return problem("Group not found.") }
+    let target=for g in db.groups { if g.id==destination && g.id!=id { break true } } else { false }
+    for p in db.projects {
+        if p.group!=id { continue }
+        if !target { return problem("Choose a different group for these projects.") }
+        for other in db.projects {
+            if other.group==destination && lower(p.name)==lower(other.name) {
+                return problem("The destination already has a project named “${p.name}”. Rename one or choose another group.")
+            }
+        }
+    }
+    for p in mut db.projects { if p.group==id { p.group=destination } }
+    db.groups.retain(|g| g.id!=id)
+    db.settings.pins.retain(|pin| pin!=id)
+    ok(id)
+}
+
+pub fn project_open(db:Store,id:u64) -> bool {
+    let .Some(i)=find_project(db,id) else { return false }
+    !db.projects[i].archived
+}
+
+pub fn first_project(db:Store) -> u64 {
+    for p in db.projects { if !p.archived { return p.id } }
+    0
+}
+
+pub fn set_project_archived(mut db:Store,id:u64,hidden:bool) -> Outcome {
+    let .Some(i)=find_project(db,id) else { return problem("Project not found.") }
+    if hidden {
+        let other=for p in db.projects { if p.id!=id && !p.archived { break true } } else { false }
+        if !other { return problem("Keep one open project. Create or restore another one first.") }
+        for r in db.rooms {
+            if r.project==id && (live_run(db,r.id)!=0 || queued_count(db,r.id)!=0) {
+                return problem("This project has unfinished work. Finish or stop its runs and clear its queue first.")
+            }
+        }
+    }
+    db.projects[i].archived=hidden
+    ok(id)
+}
+
+pub fn set_channel_archived(mut db:Store,id:u64,hidden:bool) -> Outcome {
+    let .Some(i)=find_room(db,id) else { return problem("Channel not found.") }
+    let project=db.rooms[i].project
+    if db.rooms[i].direct!=0 { return problem("Use Close chat for direct conversations.") }
+    if !project_open(db,project) { return problem("Restore the project before changing its channels.") }
+    if hidden {
+        let other=for r in db.rooms {
+            if r.id!=id && r.project==project && !r.archived && r.direct==0 { break true }
+        } else { false }
+        if !other { return problem("Keep one open channel. Create or restore another one first.") }
+        if live_run(db,id)!=0 || queued_count(db,id)!=0 {
+            return problem("Finish or stop the run and clear the queue before archiving this channel.")
+        }
+    }
+    db.rooms[i].archived=hidden
+    ok(id)
+}
+
+pub fn move_project(mut db:Store,id:u64,destination:u64,new_group:str="") -> Outcome {
+    let .Some(i)=find_project(db,id) else { return problem("Project not found.") }
+    if db.projects[i].archived { return problem("Restore this project before moving it.") }
+    if destination==0 {
+        let result=group_create(mut db,new_group)
+        if !result.error.is_empty() { return move result }
+        db.projects[i].group=result.id
+        return ok(id)
+    }
+    let name=db.projects[i].name.clone()
+    let brief=db.projects[i].brief.clone()
+    project_edit(mut db,id,destination,name,brief,"mixed")
+}
